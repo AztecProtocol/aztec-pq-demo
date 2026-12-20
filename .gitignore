@@ -1,0 +1,9 @@
+node_modules/
+target/
+dist/
+*.log
+.DS_Store
+web/public/crs/
+web/public/pq-wasm/
+codegenCache.json
+*.json.bak
