@@ -31,6 +31,8 @@ pub struct ProofMetrics {
     pub vk_id_hex: String,
     pub verified: bool,
     pub tampered_rejected: bool,
+    #[serde(default)]
+    pub digest_hex: String,
     pub nullifiers: Vec<String>,
     pub note_hashes: Vec<String>,
     pub logs_count: usize,
@@ -195,6 +197,7 @@ fn prove_and_verify_inner<E: std::fmt::Debug>(
         vk_id_hex: hex_encode(&cached.vk_id),
         verified: true,
         tampered_rejected: true,
+        digest_hex: hex_encode(&verified_digest),
         nullifiers,
         note_hashes,
         logs_count,

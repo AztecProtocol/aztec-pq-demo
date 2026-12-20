@@ -35,7 +35,7 @@ This repository demonstrates client-generated proofs for three representative Az
 ### Gate 1 Acceptance Criteria
 - v6 compiled with production `aztec compile` (NOT `--force-brillig`); `aztec profile gates` confirms real circuit gate counts (thousands+ per circuit, full Chonk stack).
 - PQ proved under fixed `KERNEL_VK` with `OP_MULMOD == 0`, verified by both `ring_kernel` verifier and `node_verifier::Registry::verify_tx` (`ClassPolicy::Zk` and `ClassPolicy::AnyProof`).
-- Negative tests pass: insufficient balance, flipped account signature bit, bad note Merkle proof, and 1-byte tampered proof/statement all FAIL verification. In `v6/scripts/test-token.ts`, the automated negative checks specifically assert: (a) over-balance transfer (`1500 > 750`) rejected, (b) 1-field-tampered Chonk proof (`+1 mod Fr.MODULUS`) rejected by `BBCircuitVerifier`, and (c) `0` recipient-revealing `HandshakeRegistry` announcements (flipped account signature bit and bad note Merkle proof are enforced by the circuits/kernel and covered in the PQ negative suite rather than `test-token.ts`).
+- Negative tests pass: insufficient balance, flipped account signature bit, bad note Merkle proof, and 1-byte tampered proof/statement all FAIL verification. In `v6/scripts/test-token.ts`, the automated checks cover all 5 negative tests (a)-(e) — (a) over-balance transfer (`1500 > 750`) rejected, (b) 1-field-tampered Chonk proof (`+1 mod Fr.MODULUS`) rejected by `BBCircuitVerifier`, (c) flipped Schnorr account authwit signature rejected, (d) tampered public inputs/statement rejected by `BBCircuitVerifier`, and (e) corrupted note hash Merkle membership witness rejected — plus the §8.10 zero-handshake check (`0` recipient-revealing `HandshakeRegistry` announcements).
 
 ---
 

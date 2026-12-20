@@ -27,7 +27,7 @@ use ring_kernel::{
 use serde::{Deserialize, Serialize};
 use verifier::proto::{H_FN, H_NOTE_HASH, HF_NOTE_HASH, HF_PUBLIC_DATA};
 
-use crate::harness::{ProofMetrics, prove_and_verify_with_program};
+use crate::harness::{ProofMetrics, hex_encode, prove_and_verify_with_program};
 
 pub const PY_SHA256: &str = include_str!("dsl/sha256.py");
 pub const PY_RSA2048: &str = include_str!("dsl/rsa2048.py");
@@ -1140,6 +1140,25 @@ pub fn execute_zkpassport(inp: &ZkPassportClaimInput) -> Result<(usize, usize), 
     Ok((exec.cycles, exec.mem_used))
 }
 
+/// Result and scenario metadata returned by [`prove_zkpassport_claim`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ZkPassportClaimResult {
+    pub metrics: ProofMetrics,
+    pub digest_hex: String,
+    pub csca_merkle_root_hex: String,
+    pub csca_leaf_index: u64,
+    pub reference_date_yyyymmdd: u64,
+    pub anchor_timestamp: u64,
+    pub min_age: u64,
+    pub service_domain: String,
+    pub service_scope: String,
+    pub policy_id_hex: String,
+    pub tx_nonce: u64,
+    pub dg1_hash_hex: String,
+    pub econtent_hash_hex: String,
+    pub signed_attrs_hash_hex: String,
+}
+
 /// Prove and independently verify a `ZKPassportClaim` transaction under fixed `KERNEL_VK`
 /// (both `ring_kernel` verifier AND `node_verifier::Registry::verify_tx`, plus 1-byte tamper checks).
 pub fn prove_and_verify_zkpassport(
@@ -1149,6 +1168,34 @@ pub fn prove_and_verify_zkpassport(
 ) -> Result<ProofMetrics, String> {
     let prep = build_zkpassport_witness(inp)?;
     prove_and_verify_with_program(zkpassport_program(), &prep, log_inv_rate, zk)
+}
+
+/// Prove and independently verify Scenario 3 (`ZKPassportClaim`) under fixed `KERNEL_VK`,
+/// returning both [`ProofMetrics`] and scenario metadata for UI display.
+pub fn prove_zkpassport_claim(
+    inp: &ZkPassportClaimInput,
+    log_inv_rate: usize,
+    zk: bool,
+) -> Result<ZkPassportClaimResult, String> {
+    let prep = build_zkpassport_witness(inp)?;
+    let digest_hex = hex_encode(&prep.digest);
+    let metrics = prove_and_verify_with_program(zkpassport_program(), &prep, log_inv_rate, zk)?;
+    Ok(ZkPassportClaimResult {
+        metrics,
+        digest_hex,
+        csca_merkle_root_hex: hex_encode(&inp.csca_merkle_root),
+        csca_leaf_index: inp.csca_leaf_index,
+        reference_date_yyyymmdd: inp.reference_date_yyyymmdd,
+        anchor_timestamp: inp.anchor_timestamp,
+        min_age: inp.min_age,
+        service_domain: inp.service_domain.clone(),
+        service_scope: inp.service_scope.clone(),
+        policy_id_hex: hex_encode(&inp.policy_id),
+        tx_nonce: inp.tx_nonce,
+        dg1_hash_hex: hex_encode(&sha256_host(&inp.dg1)),
+        econtent_hash_hex: hex_encode(&sha256_host(&inp.econtent)),
+        signed_attrs_hash_hex: hex_encode(&sha256_host(&inp.signed_attrs)),
+    })
 }
 
 // Keep unused helper reference clean in builds checking `f128_cells_lit`.

@@ -163,20 +163,25 @@ export interface V6Snapshot {
 
 /** Thrown when an `OfflineAztecNode` method is queried for a key absent from the snapshot. */
 export class OfflineSnapshotMissError extends Error {
-  constructor(
-    public readonly method: string,
-    public readonly key: string,
-  ) {
+  public readonly method: string;
+  public readonly key: string;
+
+  constructor(method: string, key: string) {
     super(`OfflineAztecNode snapshot miss in ${method}: missing key "${key}"`);
     this.name = 'OfflineSnapshotMissError';
+    this.method = method;
+    this.key = key;
   }
 }
 
 /** Thrown when an `OfflineAztecNode` method is not supported in offline snapshot mode. */
 export class OfflineUnsupportedMethodError extends Error {
-  constructor(public readonly method: string) {
+  public readonly method: string;
+
+  constructor(method: string) {
     super(`OfflineAztecNode does not support uncached RPC method "${method}" in offline mode`);
     this.name = 'OfflineUnsupportedMethodError';
+    this.method = method;
   }
 }
 

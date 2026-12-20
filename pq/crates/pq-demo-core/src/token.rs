@@ -1164,7 +1164,7 @@ fn fit_execute_log_memory(
     }
 }
 
-/// Build the full 5-contract PQ Private Token Transfer witness and demand-page it.
+/// Build the full 4-contract PQ Private Token Transfer witness and demand-page it.
 ///
 /// When `fault == TokenFault::None`, both execution passes succeed and the returned
 /// [`PreparedTokenTx`] is ready for proving via `harness::prove_and_verify_with_program`.
