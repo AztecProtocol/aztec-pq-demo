@@ -253,6 +253,9 @@ async function readCardMetrics(page, side) {
       proofSize: document.querySelector(`[data-testid="${side}-proof-size"]`)?.textContent?.trim() ?? '',
       verifiedBadge: document.querySelector(`[data-testid="${side}-verified-badge"]`)?.textContent?.trim() ?? '',
       pqRows: document.querySelector('[data-testid="pq-rows"]')?.textContent?.trim() ?? '',
+      v6PeakHeap: document.querySelector('[data-testid="v6-peak-heap"]')?.textContent?.trim() ?? '',
+      v6Gates: document.querySelector('[data-testid="v6-gates"]')?.textContent?.trim() ?? '',
+      v6FeePayer: document.querySelector('[data-testid="v6-fee-payer"]')?.textContent?.trim() ?? '',
       rows,
     };
   }, side);
@@ -288,6 +291,17 @@ async function runSide(page, scenario, side, expectedZkText) {
   }
   if (expectedZkText && !metrics.zkBadge.includes(expectedZkText)) {
     throw new Error(`${label}: expected ZK badge "${expectedZkText}", got "${metrics.zkBadge}"`);
+  }
+  if (side === 'v6') {
+    if (!metrics.v6PeakHeap || metrics.v6PeakHeap === '—') {
+      throw new Error(`${label}: expected real v6 peak WASM heap measurement, got "${metrics.v6PeakHeap}"`);
+    }
+    if (!metrics.v6Gates.includes('circuits') || !/\d/.test(metrics.v6Gates)) {
+      throw new Error(`${label}: expected real v6 profiled gate count, got "${metrics.v6Gates}"`);
+    }
+    if (!metrics.v6FeePayer || /^0x0+$/.test(metrics.v6FeePayer)) {
+      throw new Error(`${label}: expected non-zero SponsoredFPC feePayer, got "${metrics.v6FeePayer}"`);
+    }
   }
 
   // Click Tamper 1 Byte & Re-verify

@@ -57,7 +57,7 @@ import { ContractInstanceWithAddressSchema } from '@aztec-labs/stdlib/contract';
 import { GasSettings } from '@aztec-labs/stdlib/gas';
 import { OnchainDeliveryMode } from '@aztec-labs/stdlib/logs';
 import { ChonkProof } from '@aztec-labs/stdlib/proofs';
-import { collectOffchainEffects, ExecutionPayload, Tx } from '@aztec-labs/stdlib/tx';
+import { collectOffchainEffects, ExecutionPayload, mergeExecutionPayloads, Tx } from '@aztec-labs/stdlib/tx';
 import { getGasLimits } from '@aztec-labs/wallet-sdk/base-wallet';
 import { EmbeddedWallet } from '@aztec-labs/wallets/embedded';
 
@@ -144,13 +144,17 @@ class OfflineEmbeddedWallet extends EmbeddedWallet {
   ): Promise<{ tx: Tx; proveWallMs: number }> {
     const tStart = performance.now();
     await this.pxe.sync();
+    const feeExecutionPayload = await opts.fee?.paymentMethod?.getExecutionPayload();
+    const mergedPayload = feeExecutionPayload
+      ? mergeExecutionPayloads([feeExecutionPayload, executionPayload])
+      : executionPayload;
     const feeOptions = await this.completeFeeOptions({
       from: opts.from,
-      feePayer: executionPayload.feePayer,
+      feePayer: mergedPayload.feePayer,
       gasSettings: opts.fee?.gasSettings,
       forEstimation: true,
     });
-    const simulationResult = await this.simulateViaEntrypoint(executionPayload, {
+    const simulationResult = await this.simulateViaEntrypoint(mergedPayload, {
       from: opts.from,
       feeOptions,
       additionalScopes: opts.additionalScopes,
@@ -173,7 +177,7 @@ class OfflineEmbeddedWallet extends EmbeddedWallet {
     );
     for (const authwit of authWitnesses) {
       if (authwit) {
-        executionPayload.authWitnesses.push(authwit);
+        mergedPayload.authWitnesses.push(authwit);
       }
     }
     const maxTxGasLimits = await this.getMaxTxGasLimits();
@@ -187,7 +191,7 @@ class OfflineEmbeddedWallet extends EmbeddedWallet {
     });
     const finalFeeOptions = { ...feeOptions, gasSettings };
     const txRequest = await this.createTxExecutionRequestFromPayloadAndFee(
-      executionPayload,
+      mergedPayload,
       opts.from,
       finalFeeOptions,
     );
@@ -456,6 +460,7 @@ async function main(): Promise<void> {
       from: alice,
       fee: { paymentMethod },
     });
+    assert.ok(s1Prove.tx.data.feePayer.equals(fpcInstance.address), `S1 feePayer mismatch: ${s1Prove.tx.data.feePayer}`);
     const s1Verify = await verifyAndTamper('token_transfer_123', s1Prove.tx);
 
     // Scenario 2a: EthSigClaim::claim_with_eth_sig — shared vectors.json vector.
@@ -476,6 +481,7 @@ async function main(): Promise<void> {
       from: alice,
       fee: { paymentMethod },
     });
+    assert.ok(s2Prove.tx.data.feePayer.equals(fpcInstance.address), `S2 feePayer mismatch: ${s2Prove.tx.data.feePayer}`);
     const s2Verify = await verifyAndTamper('eth_sig_vector', s2Prove.tx);
 
     // Scenario 2b: Verify dynamic EIP-191 msg signing works offline with custom message!
@@ -532,6 +538,7 @@ async function main(): Promise<void> {
         from: alice,
         fee: { paymentMethod },
       });
+      assert.ok(s2DynProve.tx.data.feePayer.equals(fpcInstance.address), `S2dyn feePayer mismatch: ${s2DynProve.tx.data.feePayer}`);
       s2DynVerify = await verifier.verifyProof(s2DynProve.tx);
       assert.equal(s2DynVerify.valid, true, 'Dynamic EthSigClaim proof rejected!');
       log(`  [eth_sig_dynamic] valid=true (${s2DynVerify.durationMs}ms)`);
@@ -556,6 +563,7 @@ async function main(): Promise<void> {
       from: alice,
       fee: { paymentMethod },
     });
+    assert.ok(s3Prove.tx.data.feePayer.equals(fpcInstance.address), `S3 feePayer mismatch: ${s3Prove.tx.data.feePayer}`);
     const s3Verify = await verifyAndTamper('zkpassport_claim_age_18', s3Prove.tx);
 
     // Collect final report.

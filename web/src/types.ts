@@ -69,6 +69,7 @@ export interface V6ProveResult {
   noteHashes: string[];
   logsCount: number;
   txHash: string;
+  feePayer: string;
   forPublic: boolean;
   anchorBlockNumber: number;
   zk: true;
@@ -160,6 +161,10 @@ export interface SnapshotDemoMetadata {
   nodeVersion: string;
   rollupVersion: number;
   l1ChainId: number;
+  profiledGates?: Record<
+    ScenarioId,
+    { totalGates: number; circuitsCount: number; circuits: Array<{ name: string; gates: number }> }
+  >;
   accounts: Record<
     'admin' | 'operator' | 'alice' | 'bob',
     { type: string; address: string; secret: string; salt: string; signingKey: string }

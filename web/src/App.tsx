@@ -652,11 +652,11 @@ export default function App() {
                     </tr>
                     <tr>
                       <th>Peak JS/WASM Heap</th>
-                      <td>{fmtBytes(curV6.result.peakWasmBytes)}</td>
+                      <td data-testid="v6-peak-heap">{fmtBytes(curV6.result.peakWasmBytes)}</td>
                     </tr>
                     <tr>
                       <th>Gates / Circuits</th>
-                      <td>
+                      <td data-testid="v6-gates">
                         {curV6.result.totalGates
                           ? `${curV6.result.totalGates.toLocaleString()} (${curV6.result.circuitsCount ?? '?'} circuits)`
                           : 'ClientIVC / Chonk stack (BN254 + Grumpkin)'}
@@ -696,6 +696,10 @@ export default function App() {
                   <div className="effect-row">
                     <span>Tx Hash</span>
                     <span>{shortHex(curV6.result.txHash, 10)}</span>
+                  </div>
+                  <div className="effect-row">
+                    <span>Fee Payer (FPC)</span>
+                    <span data-testid="v6-fee-payer">{shortHex(curV6.result.feePayer, 10)}</span>
                   </div>
                   <div className="effect-row">
                     <span>First Nullifier</span>

@@ -11,6 +11,8 @@ import { loadContractArtifact, type ContractArtifact, type NoirCompiledContract 
 import { AztecAddress } from '@aztec-labs/aztec.js/addresses';
 import { CallAuthorizationRequest } from '@aztec-labs/aztec.js/authorization';
 import { Contract } from '@aztec-labs/aztec.js/contracts';
+import type { FeePaymentMethod } from '@aztec-labs/aztec.js/fee';
+import { SponsoredFeePaymentMethod } from '@aztec-labs/aztec.js/fee';
 import { Capsule } from '@aztec-labs/aztec.js/tx';
 import type { SendOptions } from '@aztec-labs/aztec.js/wallet';
 import { Fq, Fr } from '@aztec-labs/foundation/curves/bn254';
@@ -22,7 +24,7 @@ import { ContractInstanceWithAddressSchema } from '@aztec-labs/stdlib/contract';
 import { GasSettings } from '@aztec-labs/stdlib/gas';
 import { OnchainDeliveryMode } from '@aztec-labs/stdlib/logs';
 import { ChonkProof } from '@aztec-labs/stdlib/proofs';
-import { collectOffchainEffects, type ExecutionPayload, Tx } from '@aztec-labs/stdlib/tx';
+import { collectOffchainEffects, type ExecutionPayload, mergeExecutionPayloads, Tx } from '@aztec-labs/stdlib/tx';
 import { getGasLimits } from '@aztec-labs/wallet-sdk/base-wallet';
 import { EmbeddedWallet } from '@aztec-labs/wallets/embedded';
 import { get as idbGet, set as idbSet } from 'idb-keyval';
@@ -63,7 +65,21 @@ function post(msg: V6WorkerMessage): void {
   ctx.postMessage(msg);
 }
 
-function getPeakWasmBytes(): number | null {
+async function getBbWasmMemoryBytes(bb: Barretenberg): Promise<number | null> {
+  try {
+    const anyBb = bb as unknown as {
+      backend?: { wasm?: { memSize?: () => Promise<number> | number } };
+    };
+    const fn = anyBb.backend?.wasm?.memSize;
+    if (typeof fn === 'function') {
+      const size = await fn.call(anyBb.backend?.wasm);
+      if (typeof size === 'number' && Number.isFinite(size) && size > 0) {
+        return size;
+      }
+    }
+  } catch {
+    // fallback below
+  }
   try {
     const perf = performance as Performance & { memory?: { usedJSHeapSize?: number } };
     if (perf.memory && typeof perf.memory.usedJSHeapSize === 'number') {
@@ -82,17 +98,23 @@ class OfflineBrowserWallet extends EmbeddedWallet {
 
   async proveOnly(
     executionPayload: ExecutionPayload,
-    opts: Omit<SendOptions<undefined>, 'wait'>,
+    opts: Omit<SendOptions<undefined>, 'wait'> & {
+      fee?: SendOptions<undefined>['fee'] & { paymentMethod?: FeePaymentMethod };
+    },
   ): Promise<{ tx: Tx; proveWallMs: number }> {
     const tStart = performance.now();
     await this.pxe.sync();
+    const feeExecutionPayload = await opts.fee?.paymentMethod?.getExecutionPayload();
+    const mergedPayload = feeExecutionPayload
+      ? mergeExecutionPayloads([feeExecutionPayload, executionPayload])
+      : executionPayload;
     const feeOptions = await this.completeFeeOptions({
       from: opts.from,
-      feePayer: executionPayload.feePayer,
+      feePayer: mergedPayload.feePayer,
       gasSettings: opts.fee?.gasSettings,
       forEstimation: true,
     });
-    const simulationResult = await this.simulateViaEntrypoint(executionPayload, {
+    const simulationResult = await this.simulateViaEntrypoint(mergedPayload, {
       from: opts.from,
       feeOptions,
       additionalScopes: opts.additionalScopes,
@@ -115,7 +137,7 @@ class OfflineBrowserWallet extends EmbeddedWallet {
     );
     for (const authwit of authWitnesses) {
       if (authwit) {
-        executionPayload.authWitnesses.push(authwit);
+        mergedPayload.authWitnesses.push(authwit);
       }
     }
     const maxTxGasLimits = await this.getMaxTxGasLimits();
@@ -129,7 +151,7 @@ class OfflineBrowserWallet extends EmbeddedWallet {
     });
     const finalFeeOptions = { ...feeOptions, gasSettings };
     const txRequest = await this.createTxExecutionRequestFromPayloadAndFee(
-      executionPayload,
+      mergedPayload,
       opts.from,
       finalFeeOptions,
     );
@@ -460,12 +482,16 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       message: `Proving ${scenario} with ClientIVC / Chonk (${threads} threads)…`,
     });
 
-    // Match `v6/scripts/verify-offline-v6.ts` verbatim: pass `payload` directly to `proveOnly`.
-    // Note: `v6-snapshot.json` was recorded without merging SponsoredFPC's `getExecutionPayload()`,
-    // so the offline snapshot contains witnesses for the preexisting-Fee-Juice entrypoint path.
+    const paymentMethod = new SponsoredFeePaymentMethod(fpcInstance.address);
     const { tx, proveWallMs } = await wallet.proveOnly(payload, {
       from: alice,
+      fee: { paymentMethod },
     });
+    if (!tx.data.feePayer.equals(fpcInstance.address)) {
+      throw new Error(`Expected SponsoredFPC feePayer ${fpcInstance.address}, got ${tx.data.feePayer}`);
+    }
+    const peakWasmBytes = await getBbWasmMemoryBytes(bb);
+    const profiled = demo.profiledGates?.[scenario];
 
     // Save serialized tx buffer for later tamper re-verification.
     lastTxBuffers.set(scenario, new Uint8Array(tx.toBuffer()));
@@ -497,14 +523,15 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
         proofBytesLen: tx.chonkProof.toBuffer().length,
         compressedProofBytesLen: tx.chonkProof.compressedProof?.length ?? null,
         proofFieldsCount: tx.chonkProof.fields.length,
-        peakWasmBytes: getPeakWasmBytes(),
-        totalGates: null,
-        circuitsCount: null,
-        circuitBreakdown: [],
+        peakWasmBytes,
+        totalGates: profiled?.totalGates ?? null,
+        circuitsCount: profiled?.circuitsCount ?? null,
+        circuitBreakdown: profiled?.circuits ?? [],
         nullifiers,
         noteHashes,
         logsCount,
         txHash: tx.getTxHash().toString(),
+        feePayer: tx.data.feePayer.toString(),
         forPublic: Boolean(tx.data.forPublic),
         anchorBlockNumber: demo.anchorBlockNumber,
         zk: true,

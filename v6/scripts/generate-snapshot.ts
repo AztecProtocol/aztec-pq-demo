@@ -91,6 +91,7 @@ import { CallAuthorizationRequest } from '@aztec-labs/aztec.js/authorization';
 import {
   collectOffchainEffects,
   ExecutionPayload,
+  mergeExecutionPayloads,
   type Tx,
 } from '@aztec-labs/stdlib/tx';
 import { getGasLimits } from '@aztec-labs/wallet-sdk/base-wallet';
@@ -209,13 +210,17 @@ class RecordingEmbeddedWallet extends EmbeddedWallet {
   ): Promise<{ tx: Tx; proveWallMs: number }> {
     const tStart = performance.now();
     await this.pxe.sync();
+    const feeExecutionPayload = await opts.fee?.paymentMethod?.getExecutionPayload();
+    const mergedPayload = feeExecutionPayload
+      ? mergeExecutionPayloads([feeExecutionPayload, executionPayload])
+      : executionPayload;
     const feeOptions = await this.completeFeeOptions({
       from: opts.from,
-      feePayer: executionPayload.feePayer,
+      feePayer: mergedPayload.feePayer,
       gasSettings: opts.fee?.gasSettings,
       forEstimation: true,
     });
-    const simulationResult = await this.simulateViaEntrypoint(executionPayload, {
+    const simulationResult = await this.simulateViaEntrypoint(mergedPayload, {
       from: opts.from,
       feeOptions,
       additionalScopes: opts.additionalScopes,
@@ -238,7 +243,7 @@ class RecordingEmbeddedWallet extends EmbeddedWallet {
     );
     for (const authwit of authWitnesses) {
       if (authwit) {
-        executionPayload.authWitnesses.push(authwit);
+        mergedPayload.authWitnesses.push(authwit);
       }
     }
     const maxTxGasLimits = await this.getMaxTxGasLimits();
@@ -252,7 +257,7 @@ class RecordingEmbeddedWallet extends EmbeddedWallet {
     });
     const finalFeeOptions = { ...feeOptions, gasSettings };
     const txRequest = await this.createTxExecutionRequestFromPayloadAndFee(
-      executionPayload,
+      mergedPayload,
       opts.from,
       finalFeeOptions,
     );
@@ -263,6 +268,40 @@ class RecordingEmbeddedWallet extends EmbeddedWallet {
     const tx = await provenTx.toTx();
     const proveWallMs = Math.round(performance.now() - tStart);
     return { tx, proveWallMs };
+  }
+
+  async profilePayload(
+    executionPayload: ExecutionPayload,
+    opts: Omit<SendOptions<undefined>, 'wait'>,
+  ): Promise<{ totalGates: number; circuitsCount: number; circuits: { name: string; gates: number }[] }> {
+    await this.pxe.sync();
+    const feeExecutionPayload = await opts.fee?.paymentMethod?.getExecutionPayload();
+    const mergedPayload = feeExecutionPayload
+      ? mergeExecutionPayloads([feeExecutionPayload, executionPayload])
+      : executionPayload;
+    const feeOptions = await this.completeFeeOptions({
+      from: opts.from,
+      feePayer: mergedPayload.feePayer,
+      gasSettings: opts.fee?.gasSettings,
+      forEstimation: true,
+    });
+    const txRequest = await this.createTxExecutionRequestFromPayloadAndFee(
+      mergedPayload,
+      opts.from,
+      feeOptions,
+    );
+    const profile = await this.pxe.profileTx(txRequest, {
+      profileMode: 'gates',
+      skipProofGeneration: true,
+      scopes: this.scopesFrom(opts.from, opts.additionalScopes ?? [], opts.sendMessagesAs),
+      senderForTags: this.senderForTagsFrom(opts.from, opts.sendMessagesAs),
+    });
+    const circuits = profile.executionSteps.map((step) => ({
+      name: step.functionName,
+      gates: Number(step.gateCount ?? 0),
+    }));
+    const totalGates = circuits.reduce((acc, c) => acc + c.gates, 0);
+    return { totalGates, circuitsCount: circuits.length, circuits };
   }
 }
 
@@ -1439,8 +1478,8 @@ async function main(): Promise<void> {
     log(`recordingWallet Alice initial balance: ${aliceBal}`);
     assert.equal(aliceBal, BigInt(tv.initial_balance), `Expected balance ${tv.initial_balance}, got ${aliceBal}`);
 
-    // Scenario 1: Token::transfer(bob, 250) — prove only (DO NOT send!).
-    log(`recording Scenario 1: Token::transfer(bob, ${tv.default_transfer_amount}) (proveOnly)...`);
+    // Scenario 1: Token::transfer(bob, 250) — prove only (DO NOT send!), validate with realNode.isValidTx.
+    log(`recording Scenario 1: Token::transfer(bob, ${tv.default_transfer_amount}) (proveOnly + SponsoredFPC)...`);
     const tokenPayload = await tokenAlice.methods
       .transfer(bob, BigInt(tv.default_transfer_amount))
       .request();
@@ -1448,10 +1487,14 @@ async function main(): Promise<void> {
       from: alice,
       fee: { paymentMethod },
     });
-    log(`  Scenario 1 proved in ${s1.proveWallMs}ms (fields=${s1.tx.chonkProof.fields.length})`);
+    assert.ok(s1.tx.data.feePayer.equals(sponsoredFpcInstance.address), `S1 feePayer mismatch: ${s1.tx.data.feePayer}`);
+    const s1Valid = await rawNode.isValidTx(s1.tx, { isSimulation: false });
+    assert.equal(s1Valid.result, 'valid', `S1 rejected by realNode.isValidTx: ${JSON.stringify(s1Valid)}`);
+    const s1Gates = await recordingWallet.profilePayload(tokenPayload, { from: alice, fee: { paymentMethod } });
+    log(`  Scenario 1 proved in ${s1.proveWallMs}ms (fields=${s1.tx.chonkProof.fields.length}, feePayer=${s1.tx.data.feePayer}, isValidTx=valid, gates=${s1Gates.totalGates} across ${s1Gates.circuitsCount} circuits)`);
 
-    // Scenario 2: EthSigClaim::claim_with_eth_sig (vectors.json) — prove only (DO NOT send!).
-    log('recording Scenario 2: EthSigClaim::claim_with_eth_sig (proveOnly)...');
+    // Scenario 2: EthSigClaim::claim_with_eth_sig (vectors.json) — prove only (DO NOT send!), validate with realNode.isValidTx.
+    log('recording Scenario 2: EthSigClaim::claim_with_eth_sig (proveOnly + SponsoredFPC)...');
     const claimAlice = EthSigClaimContract.at(ethSigClaimInstance.address, recordingWallet);
     const ev = vectors.eth_sig;
     const claimPayload = await claimAlice.methods
@@ -1469,7 +1512,11 @@ async function main(): Promise<void> {
       from: alice,
       fee: { paymentMethod },
     });
-    log(`  Scenario 2 proved in ${s2.proveWallMs}ms (fields=${s2.tx.chonkProof.fields.length})`);
+    assert.ok(s2.tx.data.feePayer.equals(sponsoredFpcInstance.address), `S2 feePayer mismatch: ${s2.tx.data.feePayer}`);
+    const s2Valid = await rawNode.isValidTx(s2.tx, { isSimulation: false });
+    assert.equal(s2Valid.result, 'valid', `S2 rejected by realNode.isValidTx: ${JSON.stringify(s2Valid)}`);
+    const s2Gates = await recordingWallet.profilePayload(claimPayload, { from: alice, fee: { paymentMethod } });
+    log(`  Scenario 2 proved in ${s2.proveWallMs}ms (fields=${s2.tx.chonkProof.fields.length}, feePayer=${s2.tx.data.feePayer}, isValidTx=valid, gates=${s2Gates.totalGates} across ${s2Gates.circuitsCount} circuits)`);
 
     // Also record get_claim_count utility call so offline UI can query it too.
     const initialClaimCount = extractScalar(
@@ -1477,8 +1524,8 @@ async function main(): Promise<void> {
     );
     assert.equal(initialClaimCount, 0n, 'Expected initial EthSigClaim count == 0');
 
-    // Scenario 3: ZKPassportCredentials::claim_age_18 (fixture.json capsule) — prove only (DO NOT send!).
-    log('recording Scenario 3: ZKPassportCredentials::claim_age_18 (proveOnly)...');
+    // Scenario 3: ZKPassportCredentials::claim_age_18 (fixture.json capsule) — prove only (DO NOT send!), validate with realNode.isValidTx.
+    log('recording Scenario 3: ZKPassportCredentials::claim_age_18 (proveOnly + SponsoredFPC)...');
     const credsAlice = await Contract.at(credentials.address, credentialsArtifact, recordingWallet);
     const capsuleBlob = assembleProofCapsule(zkpFixture);
     const capsule = new Capsule(credentials.address, PROOF_CAPSULE_SLOT, capsuleBlob, alice);
@@ -1490,7 +1537,11 @@ async function main(): Promise<void> {
       from: alice,
       fee: { paymentMethod },
     });
-    log(`  Scenario 3 proved in ${s3.proveWallMs}ms (fields=${s3.tx.chonkProof.fields.length})`);
+    assert.ok(s3.tx.data.feePayer.equals(sponsoredFpcInstance.address), `S3 feePayer mismatch: ${s3.tx.data.feePayer}`);
+    const s3Valid = await rawNode.isValidTx(s3.tx, { isSimulation: false });
+    assert.equal(s3Valid.result, 'valid', `S3 rejected by realNode.isValidTx: ${JSON.stringify(s3Valid)}`);
+    const s3Gates = await recordingWallet.profilePayload(zkpPayload, { from: alice, fee: { paymentMethod } });
+    log(`  Scenario 3 proved in ${s3.proveWallMs}ms (fields=${s3.tx.chonkProof.fields.length}, feePayer=${s3.tx.data.feePayer}, isValidTx=valid, gates=${s3Gates.totalGates} across ${s3Gates.circuitsCount} circuits)`);
 
     // Also record has_credential utility call.
     const initialHasCredRaw = await credsAlice.methods.has_credential(alice).simulate({ from: alice });
@@ -1547,6 +1598,11 @@ async function main(): Promise<void> {
         nodeVersion: nodeInfo.nodeVersion,
         rollupVersion: nodeInfo.rollupVersion,
         l1ChainId: nodeInfo.l1ChainId,
+        profiledGates: {
+          token: s1Gates,
+          eth_sig: s2Gates,
+          zkpassport: s3Gates,
+        },
         accounts: {
           admin: {
             type: 'schnorr_initializerless',
