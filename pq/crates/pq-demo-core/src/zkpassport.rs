@@ -53,7 +53,15 @@ const ZKP_MAX_FEES: [u128; 2] = [1_000_000_000_000, 5_000_000_000_000];
 const ZKP_MAX_FEE: u128 =
     12_500u128 * 1_000_000_000_000u128 + 750_000u128 * 5_000_000_000_000u128;
 const ZKP_FEE_NOTE_AMOUNT: u128 = 20_000_000_000_000_000_000;
-const ZKP_NOW: u64 = 1_800_000_000;
+/// 2026-12-20 12:00:00 UTC (matches `fixtures/crypto-vectors/vectors.json` `reference_date_yyyymmdd = 20261220`).
+pub const ZKP_NOW: u64 = 1_797_768_000;
+pub const ZKP_PINNED_MIN_AGE: u64 = 18;
+pub const ZKP_PINNED_POLICY_ID: u64 = 1;
+pub const ZKP_PINNED_SERVICE_DOMAIN: &str = "demo.aztec.network";
+pub const ZKP_PINNED_SERVICE_SCOPE: &str = "age-18-credential";
+const ZKP_DOM_LOG_TAG: &[u8] = b"aztec-pq-demo/zkpassport/log-tag/v1";
+const ZKP_DOM_LOG_KEY: &[u8] = b"aztec-pq-demo/zkpassport/log-key/v1";
+const ZKP_DOM_LOG_MAC: &[u8] = b"aztec-pq-demo/zkpassport/log-mac/v1";
 
 /// Minimal prelude providing `u64_sub_b` (identical semantics to `mike_bench/dsl/integers.py`)
 /// without coupling to `aztec-zkvm` filesystem paths.
@@ -109,6 +117,7 @@ pub struct ZkPassportClaimInput {
     pub csca_merkle_root: [u8; 32],
     pub csca_merkle_siblings: Vec<[u8; 32]>,
     pub reference_date_yyyymmdd: u64,
+    pub anchor_timestamp: u64,
     pub min_age: u64,
     pub service_domain: String,
     pub service_scope: String,
@@ -133,6 +142,7 @@ struct ZkPassportVectorJson {
     csca_leaf_index: u64,
     csca_merkle_root_hex: String,
     csca_merkle_siblings_hex: Vec<String>,
+    #[allow(dead_code)]
     domain_tag: String,
     valid: PassportEntryJson,
     negatives: PassportNegativesJson,
@@ -381,10 +391,11 @@ fn parse_entry(base: &ZkPassportVectorJson, e: &PassportEntryJson) -> Result<ZkP
         csca_merkle_root: hex_decode_32(&base.csca_merkle_root_hex)?,
         csca_merkle_siblings: siblings,
         reference_date_yyyymmdd: base.reference_date_yyyymmdd,
+        anchor_timestamp: ZKP_NOW,
         min_age: base.min_age,
         service_domain: base.service_domain.clone(),
         service_scope: base.service_scope.clone(),
-        policy_id: keccak_bytes(base.domain_tag.as_bytes()),
+        policy_id: fr_from_u64(ZKP_PINNED_POLICY_ID),
         tx_nonce: 1,
         flip_sphincs_sig_bit: false,
     })
@@ -854,7 +865,7 @@ pub fn build_zkpassport_witness(inp: &ZkPassportClaimInput) -> Result<PreparedTr
     header[12] = fr_from_u64(ZKP_CHAIN_ID);
     header[13] = fr_from_u64(ZKP_VERSION);
     header[14] = fr_from_u64(100);
-    header[16] = fr_from_u64(ZKP_NOW);
+    header[16] = fr_from_u64(inp.anchor_timestamp);
 
     let chain_id = fr_from_u64(ZKP_CHAIN_ID);
     let version = fr_from_u64(ZKP_VERSION);
@@ -995,9 +1006,21 @@ pub fn build_zkpassport_witness(inp: &ZkPassportClaimInput) -> Result<PreparedTr
     let zkp_log_sec = label_hash("zkp_log_sec");
     let zkp_sec_c = fr_to_cells(&zkp_log_sec);
     let zkp_self_c = fr_to_cells(&zkp_addr);
-    let tag_fr = keccak_cells_rust(&[zkp_sec_c[0], zkp_sec_c[1], zkp_self_c[0], zkp_self_c[1], f(0u64)]);
-    let tag_c = fr_to_cells(&tag_fr);
-    let key_fr = keccak_cells_rust(&[tag_c[0], tag_c[1], acct_cells[0], acct_cells[1]]);
+    let dom_log_tag = fr_to_cells(&keccak_bytes(ZKP_DOM_LOG_TAG));
+    let dom_log_key = fr_to_cells(&keccak_bytes(ZKP_DOM_LOG_KEY));
+    let dom_log_mac = fr_to_cells(&keccak_bytes(ZKP_DOM_LOG_MAC));
+    let tag_fr = keccak_cells_rust(&[
+        dom_log_tag[0], dom_log_tag[1],
+        zkp_sec_c[0], zkp_sec_c[1],
+        zkp_self_c[0], zkp_self_c[1],
+        f(0u64),
+    ]);
+    let key_fr = keccak_cells_rust(&[
+        dom_log_key[0], dom_log_key[1],
+        zkp_sec_c[0], zkp_sec_c[1],
+        zkp_self_c[0], zkp_self_c[1],
+        acct_cells[0], acct_cells[1],
+    ]);
     let key_c = fr_to_cells(&key_fr);
     let ks0 = keccak_cells_rust(&[key_c[0], key_c[1], f(0u64)]);
     let ks1 = keccak_cells_rust(&[key_c[0], key_c[1], f(1u64)]);
@@ -1006,7 +1029,10 @@ pub fn build_zkpassport_witness(inp: &ZkPassportClaimInput) -> Result<PreparedTr
     let ct01_c = fr_to_cells(&ct01);
     let ct23_c = fr_to_cells(&ct23);
     let mac = keccak_cells_rust(&[
-        key_c[0], key_c[1], ct01_c[0], ct01_c[1], ct23_c[0], ct23_c[1],
+        dom_log_mac[0], dom_log_mac[1],
+        key_c[0], key_c[1],
+        ct01_c[0], ct01_c[1],
+        ct23_c[0], ct23_c[1],
     ]);
     let zkp_log_fields = vec![tag_fr, ct01, ct23, mac, dom_hash, scp_hash];
     replay.emit_log(zkp_addr, &zkp_log_fields, &[], Some(cred_unique));
@@ -1017,6 +1043,11 @@ pub fn build_zkpassport_witness(inp: &ZkPassportClaimInput) -> Result<PreparedTr
         .flat_map(fr_to_cells)
         .collect();
 
+    let ref_y = inp.reference_date_yyyymmdd / 10_000;
+    let ref_m = (inp.reference_date_yyyymmdd / 100) % 100;
+    let ref_d = inp.reference_date_yyyymmdd % 100;
+
+    extra.push(("zkp_ref_ymd".into(), vec![vec![f(ref_y), f(ref_m), f(ref_d)]]));
     extra.push(("zkp_dg1".into(), vec![inp.dg1.iter().map(|&b| f(u64::from(b))).collect()]));
     extra.push(("zkp_econtent".into(), vec![inp.econtent.iter().map(|&b| f(u64::from(b))).collect()]));
     extra.push(("zkp_signed_attrs".into(), vec![inp.signed_attrs.iter().map(|&b| f(u64::from(b))).collect()]));
@@ -1049,7 +1080,7 @@ pub fn build_zkpassport_witness(inp: &ZkPassportClaimInput) -> Result<PreparedTr
         0,
         header,
         fpc_addr,
-        (ZKP_NOW + 3600, ZKP_NOW + 3600),
+        (inp.anchor_timestamp + 3600, inp.anchor_timestamp + 3600),
         proto_nf,
         groups,
     );

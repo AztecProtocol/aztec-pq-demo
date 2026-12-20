@@ -41,7 +41,7 @@ registerHooks({
   },
 });
 
-import { NO_FROM } from '@aztec-labs/aztec.js/account';
+import { NO_FROM, type Account } from '@aztec-labs/aztec.js/account';
 import { AztecAddress } from '@aztec-labs/aztec.js/addresses';
 import { getContractInstanceFromInstantiationParams } from '@aztec-labs/aztec.js/contracts';
 import { SponsoredFeePaymentMethod } from '@aztec-labs/aztec.js/fee';
@@ -51,11 +51,13 @@ import { DomainSeparator, SPONSORED_FPC_SALT } from '@aztec-labs/constants';
 import { Fq, Fr } from '@aztec-labs/foundation/curves/bn254';
 import { GrumpkinScalar, Point } from '@aztec-labs/foundation/curves/grumpkin';
 import { createLogger } from '@aztec-labs/foundation/log';
+import { MembershipWitness } from '@aztec-labs/foundation/trees';
 import { TokenContract } from '@aztec-labs/noir-contracts.js/Token';
 import { SponsoredFPCContract } from '@aztec-labs/noir-contracts.js/SponsoredFPC';
 import type { ExecutionHooks, PXE, TaggingSecretStrategy } from '@aztec-labs/pxe/server';
 import { STANDARD_HANDSHAKE_REGISTRY_ADDRESS } from '@aztec-labs/standard-contracts/handshake-registry/constants';
 import { poseidon2HashWithSeparator } from '@aztec-labs/foundation/crypto/poseidon';
+import { AuthWitness } from '@aztec-labs/stdlib/auth-witness';
 import { OnchainDeliveryMode, SiloedTag, Tag } from '@aztec-labs/stdlib/logs';
 import { ChonkProof } from '@aztec-labs/stdlib/proofs';
 import { Tx } from '@aztec-labs/stdlib/tx';
@@ -86,10 +88,40 @@ interface TokenVectors {
   token_decimals: number;
 }
 
-/** Thin EmbeddedWallet subclass exposing its underlying PXE instance for tagging-source registration. */
+/** Thin EmbeddedWallet subclass exposing its underlying PXE instance and optional Schnorr-authwit fault injection. */
 class InspectableEmbeddedWallet extends EmbeddedWallet {
+  corruptNextSignature = false;
+  corruptedSignatureHits = 0;
+
   getPxe(): PXE {
     return this.pxe;
+  }
+
+  protected override async getAccountFromAddress(address: AztecAddress): Promise<Account> {
+    const account = await super.getAccountFromAddress(address);
+    if (!this.corruptNextSignature) {
+      return account;
+    }
+    return new Proxy(account, {
+      get: (target, prop, receiver) => {
+        if (prop === 'createTxExecutionRequest') {
+          return async (...args: Parameters<Account['createTxExecutionRequest']>) => {
+            const txReq = await target.createTxExecutionRequest(...args);
+            if (txReq.authWitnesses.length > 0) {
+              this.corruptedSignatureHits++;
+              const orig = txReq.authWitnesses[0];
+              const flipped = orig.witness.map((f, i) =>
+                i === 0 ? new Fr((f.toBigInt() + 1n) % Fr.MODULUS) : f,
+              );
+              txReq.authWitnesses[0] = new AuthWitness(orig.requestHash, flipped);
+            }
+            return txReq;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
   }
 }
 
@@ -227,6 +259,102 @@ function tamperTxChonkProof(tx: Tx): Tx {
   );
 }
 
+/** Clone a Tx and mutate one public input / tx-effect field (leaving the ChonkProof untouched and valid). */
+function tamperTxPublicInputs(tx: Tx): { tamperedTx: Tx; mutatedField: string; before: string; after: string } {
+  const cloned = Tx.fromBuffer(tx.toBuffer());
+  const pubInputsBefore = cloned.data.publicInputs().toFields();
+
+  let mutatedField: string;
+  let before: Fr;
+  let after: Fr;
+
+  if (cloned.data.forPublic) {
+    const rev = cloned.data.forPublic.revertibleAccumulatedData;
+    const nonRev = cloned.data.forPublic.nonRevertibleAccumulatedData;
+    if (rev.noteHashes.length > 0 && !rev.noteHashes[0].isZero()) {
+      mutatedField = 'forPublic.revertibleAccumulatedData.noteHashes[0]';
+      before = rev.noteHashes[0];
+      after = new Fr((before.toBigInt() + 1n) % Fr.MODULUS);
+      rev.noteHashes[0] = after;
+    } else if (nonRev.nullifiers.length > 0 && !nonRev.nullifiers[0].isZero()) {
+      mutatedField = 'forPublic.nonRevertibleAccumulatedData.nullifiers[0]';
+      before = nonRev.nullifiers[0];
+      after = new Fr((before.toBigInt() + 1n) % Fr.MODULUS);
+      nonRev.nullifiers[0] = after;
+    } else {
+      mutatedField = 'expirationTimestamp';
+      before = new Fr(cloned.data.expirationTimestamp);
+      cloned.data.expirationTimestamp = cloned.data.expirationTimestamp + 1n;
+      after = new Fr(cloned.data.expirationTimestamp);
+    }
+  } else if (cloned.data.forRollup) {
+    const end = cloned.data.forRollup.end;
+    if (end.noteHashes.length > 0 && !end.noteHashes[0].isZero()) {
+      mutatedField = 'forRollup.end.noteHashes[0]';
+      before = end.noteHashes[0];
+      after = new Fr((before.toBigInt() + 1n) % Fr.MODULUS);
+      end.noteHashes[0] = after;
+    } else if (end.nullifiers.length > 0 && !end.nullifiers[0].isZero()) {
+      mutatedField = 'forRollup.end.nullifiers[0]';
+      before = end.nullifiers[0];
+      after = new Fr((before.toBigInt() + 1n) % Fr.MODULUS);
+      end.nullifiers[0] = after;
+    } else {
+      mutatedField = 'expirationTimestamp';
+      before = new Fr(cloned.data.expirationTimestamp);
+      cloned.data.expirationTimestamp = cloned.data.expirationTimestamp + 1n;
+      after = new Fr(cloned.data.expirationTimestamp);
+    }
+  } else {
+    throw new Error('Tx has neither forPublic nor forRollup public inputs');
+  }
+
+  const pubInputsAfter = cloned.data.publicInputs().toFields();
+  const changedCount = pubInputsBefore.filter((f, i) => !f.equals(pubInputsAfter[i])).length;
+  if (changedCount === 0) {
+    throw new Error(`Mutating ${mutatedField} did not change tx.data.publicInputs().toFields()`);
+  }
+
+  const tamperedTx = new Tx(
+    cloned.txHash,
+    cloned.data,
+    cloned.chonkProof,
+    cloned.contractClassLogFields,
+    cloned.publicFunctionCalldata,
+  );
+  return { tamperedTx, mutatedField, before: before.toString(), after: after.toString() };
+}
+
+/** Wrap an AztecNode to optionally corrupt note hash Merkle membership witnesses returned to PXE. */
+function wrapNodeToCorruptNoteWitness(
+  node: AztecNode,
+  shouldCorrupt: () => boolean,
+  onCorrupt: () => void,
+): AztecNode {
+  return new Proxy(node, {
+    get(target, prop, receiver) {
+      if (prop === 'getNoteHashMembershipWitness') {
+        return async (
+          referenceBlock: Parameters<AztecNode['getNoteHashMembershipWitness']>[0],
+          noteHash: Parameters<AztecNode['getNoteHashMembershipWitness']>[1],
+        ) => {
+          const witness = await target.getNoteHashMembershipWitness(referenceBlock, noteHash);
+          if (!shouldCorrupt() || !witness) {
+            return witness;
+          }
+          onCorrupt();
+          const tamperedSiblingPath = witness.siblingPath.map((f, i) =>
+            i === 0 ? new Fr((f.toBigInt() + 1n) % Fr.MODULUS) : f,
+          ) as typeof witness.siblingPath;
+          return new MembershipWitness(witness.siblingPath.length, witness.leafIndex, tamperedSiblingPath);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 async function main(): Promise<void> {
   const vectorsRaw = JSON.parse(readFileSync(VECTORS_PATH, 'utf8'));
   const v: TokenVectors = vectorsRaw.token;
@@ -255,9 +383,13 @@ async function main(): Promise<void> {
   let adminWallet: InspectableEmbeddedWallet | undefined;
   let aliceWallet: InspectableEmbeddedWallet | undefined;
   let bobWallet: InspectableEmbeddedWallet | undefined;
+  let badWitnessWallet: InspectableEmbeddedWallet | undefined;
   let verifier: BBCircuitVerifier | undefined;
+  let cleanedUp = false;
 
   const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     killProcessGroup(nodeProc, 'aztec-local-network');
     nodeProc = undefined;
     killProcessGroup(anvilProc, 'aztec-anvil');
@@ -269,11 +401,15 @@ async function main(): Promise<void> {
     }
   };
 
+  const onExit = () => {
+    cleanup();
+  };
   const onSignal = (sig: NodeJS.Signals) => {
     console.warn(`[signal] Received ${sig}, cleaning up...`);
     cleanup();
-    process.exit(130);
+    process.exit(sig === 'SIGINT' ? 130 : 143);
   };
+  process.once('exit', onExit);
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
 
@@ -641,7 +777,7 @@ async function main(): Promise<void> {
       throw new Error('NEGATIVE TEST FAILED: transfer of 1500 (> 750) unexpectedly succeeded!');
     }
 
-    // 14. Negative test (b): 1-byte tampered Chonk proof MUST be rejected by BBCircuitVerifier.
+    // 14. Negative test (b): 1-field-tampered Chonk proof MUST be rejected by BBCircuitVerifier.
     console.log('[negative-b] Verifying 1-field-tampered Chonk proof via BBCircuitVerifier...');
     const tamperedTx = tamperTxChonkProof(provedTx);
     const tamperedVerify = await verifier.verifyProof(tamperedTx);
@@ -650,17 +786,134 @@ async function main(): Promise<void> {
       throw new Error('NEGATIVE TEST FAILED: BBCircuitVerifier ACCEPTED a tampered Chonk proof!');
     }
 
+    // 15. Negative test (c): flipped Schnorr account signature / invalid authwit MUST be rejected.
+    console.log('[negative-c] Attempting transfer with flipped Schnorr account authwit signature...');
+    let badSigFailed = false;
+    let badSigError = '';
+    aliceWallet.corruptedSignatureHits = 0;
+    aliceWallet.corruptNextSignature = true;
+    try {
+      await tokenAlice.methods.transfer(bobAddress, 1n).send({ from: aliceAddress, fee: { paymentMethod } });
+    } catch (err) {
+      badSigFailed = true;
+      badSigError = err instanceof Error ? err.message : String(err);
+    } finally {
+      aliceWallet.corruptNextSignature = false;
+    }
+    const badSigHits = aliceWallet.corruptedSignatureHits;
+    console.log('[negative-c] result:', {
+      rejected: badSigFailed,
+      corruptedSignatureHits: badSigHits,
+      error: badSigError.slice(0, 240),
+    });
+    if (!badSigFailed) {
+      throw new Error('NEGATIVE TEST FAILED: transfer with flipped Schnorr account signature unexpectedly succeeded!');
+    }
+    if (badSigHits === 0) {
+      throw new Error('NEGATIVE TEST FAILED: Schnorr signature fault injection was never triggered!');
+    }
+
+    // 16. Negative test (d): tampered public inputs / statement (valid ChonkProof untouched) MUST be rejected by BBCircuitVerifier.
+    console.log('[negative-d] Verifying valid Chonk proof with tampered public inputs via BBCircuitVerifier...');
+    const {
+      tamperedTx: tamperedPublicInputsTx,
+      mutatedField,
+      before: pubInputBefore,
+      after: pubInputAfter,
+    } = tamperTxPublicInputs(provedTx);
+    const tamperedPubInputsVerify = await verifier.verifyProof(tamperedPublicInputsTx);
+    console.log('[negative-d] result:', {
+      rejected: !tamperedPubInputsVerify.valid,
+      mutatedField,
+      before: pubInputBefore,
+      after: pubInputAfter,
+      verifyResult: tamperedPubInputsVerify,
+    });
+    if (tamperedPubInputsVerify.valid) {
+      throw new Error('NEGATIVE TEST FAILED: BBCircuitVerifier ACCEPTED a valid Chonk proof with tampered public inputs!');
+    }
+
+    // 17. Negative test (e): corrupted note hash Merkle membership witness MUST be rejected.
+    console.log('[negative-e] Attempting transfer with corrupted note hash Merkle membership witness...');
+    let corruptNoteWitness = false;
+    let corruptedNoteWitnessHits = 0;
+    const badWitnessNode = wrapNodeToCorruptNoteWitness(
+      rawNode,
+      () => corruptNoteWitness,
+      () => {
+        corruptedNoteWitnessHits++;
+      },
+    );
+    badWitnessWallet = (await InspectableEmbeddedWallet.create(badWitnessNode, {
+      ephemeral: true,
+      logger: createLogger('node2a:alice-bad-witness'),
+      pxe: { proverEnabled: true, hooks: aliceHooks },
+    })) as InspectableEmbeddedWallet;
+    await badWitnessWallet.registerContract(sponsoredFpcInstance, SponsoredFPCContract.artifact);
+    await badWitnessWallet.registerContract(tokenInstance, TokenContract.artifact);
+    await badWitnessWallet.createSchnorrAccount(aliceSecret, aliceSalt, aliceSigningKey, 'alice-bad-witness');
+    await badWitnessWallet.getPxe().registerTaggingSecretSource({
+      kind: 'arbitrary-secret',
+      recipient: aliceAddress,
+      secret: deployerToAliceTagSecret,
+    });
+    const tokenAliceBadWitness = TokenContract.at(tokenAddress, badWitnessWallet);
+
+    let badWitnessFailed = false;
+    let badWitnessError = '';
+    corruptNoteWitness = true;
+    try {
+      await tokenAliceBadWitness.methods.transfer(bobAddress, 1n).send({ from: aliceAddress, fee: { paymentMethod } });
+    } catch (err) {
+      badWitnessFailed = true;
+      badWitnessError = err instanceof Error ? err.message : String(err);
+    } finally {
+      corruptNoteWitness = false;
+    }
+    console.log('[negative-e] result:', {
+      rejected: badWitnessFailed,
+      corruptedNoteWitnessHits,
+      error: badWitnessError.slice(0, 240),
+    });
+    if (!badWitnessFailed) {
+      throw new Error('NEGATIVE TEST FAILED: transfer with corrupted note Merkle proof unexpectedly succeeded!');
+    }
+    if (corruptedNoteWitnessHits === 0) {
+      throw new Error('NEGATIVE TEST FAILED: note Merkle witness fault injection was never triggered!');
+    }
+
+    // Re-check balances after all negative tests to ensure zero state corruption.
+    const aliceBalFinal = extractBalance(
+      await tokenAlice.methods.balance_of_private(aliceAddress).simulate({ from: aliceAddress }),
+    );
+    const bobBalFinal = extractBalance(
+      await tokenBob.methods.balance_of_private(bobAddress).simulate({ from: bobAddress }),
+    );
+    if (aliceBalFinal !== BigInt(v.expected_change_amount) || bobBalFinal !== BigInt(v.default_transfer_amount)) {
+      throw new Error(
+        `State mutated by negative tests! Expected Alice=${v.expected_change_amount} Bob=${v.default_transfer_amount}, got Alice=${aliceBalFinal} Bob=${bobBalFinal}`,
+      );
+    }
+
     // Summary JSON line for easy parsing.
     const summary = {
       status: 'PASS',
       nodeVersion: nodeInfo.nodeVersion,
       rollupVersion: nodeInfo.rollupVersion,
+      ports: {
+        anvil: ANVIL_PORT,
+        node: LOCAL_NET_PORT,
+        admin: LOCAL_NET_ADMIN_PORT,
+        p2p: LOCAL_NET_P2P_PORT,
+      },
       deliveryMode: 'MessageDelivery::onchain_unconstrained() via arbitrary-secret (Alice->Bob) + address-derived (self change)',
       recipientRevealingHandshakes: handshakeAnnouncements,
       balances: {
         aliceBefore: aliceBalBefore.toString(),
         aliceAfter: aliceBalAfter.toString(),
         bobAfter: bobBalAfter.toString(),
+        aliceFinalAfterNegatives: aliceBalFinal.toString(),
+        bobFinalAfterNegatives: bobBalFinal.toString(),
       },
       chonk: {
         totalGates,
@@ -683,7 +936,16 @@ async function main(): Promise<void> {
       },
       negativeTests: {
         overBalanceRejected: overBalanceFailed,
+        overBalanceError: overBalanceError.slice(0, 240),
         tamperedProofRejected: !tamperedVerify.valid,
+        badSchnorrSignatureRejected: badSigFailed,
+        badSchnorrSignatureHits: badSigHits,
+        badSchnorrSignatureError: badSigError.slice(0, 240),
+        tamperedPublicInputsRejected: !tamperedPubInputsVerify.valid,
+        tamperedPublicInputsField: mutatedField,
+        badNoteMerkleWitnessRejected: badWitnessFailed,
+        badNoteMerkleWitnessHits: corruptedNoteWitnessHits,
+        badNoteMerkleWitnessError: badWitnessError.slice(0, 240),
         zeroHandshakes: handshakeAnnouncements === 0,
       },
     };
@@ -691,10 +953,12 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(summary, null, 2));
   } finally {
     await verifier?.stop().catch(() => {});
+    await badWitnessWallet?.stop().catch(() => {});
     await bobWallet?.stop().catch(() => {});
     await aliceWallet?.stop().catch(() => {});
     await adminWallet?.stop().catch(() => {});
     cleanup();
+    process.off('exit', onExit);
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
     console.log('[cleanup] Ephemeral local network and anvil stopped.');

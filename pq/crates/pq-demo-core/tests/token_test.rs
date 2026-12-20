@@ -2,18 +2,28 @@
 
 use std::fs;
 
-use node_verifier::v3::{Item, decode};
+use node_verifier::v3::{G_LOG_NR, G_LOG_RV, Item, decode};
 use pq1::names;
 use pq_demo_core::token::{
     TokenFault, TokenTransferParams, execute_token_transfer_with_fault,
     prepare_token_transfer_with_fault, prove_token_transfer,
 };
 use pq_demo_core::{hex_encode, verify_raw_tx};
-use ring_kernel::mike_bench::world::{decrypt_aes_cbc_note, unpack_log_cells};
+use ring_kernel::mike_bench::world::decrypt_aes_cbc_note;
 use ring_kernel::{fr_from_u64, keyed_hash};
 use serde_json::Value;
 
-fn load_token_vectors() -> (u64, u64, u64) {
+fn parse_hex_32(s: &str) -> [u8; 32] {
+    let hex = s.strip_prefix("0x").unwrap_or(s);
+    assert_eq!(hex.len(), 64, "expected 32-byte hex string");
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("valid hex");
+    }
+    out
+}
+
+fn load_token_vectors() -> (u64, u64, u64, [u8; 32], [u8; 32]) {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../fixtures/crypto-vectors/vectors.json"
@@ -29,19 +39,64 @@ fn load_token_vectors() -> (u64, u64, u64) {
         tok["expected_change_amount"]
             .as_u64()
             .expect("expected_change_amount"),
+        parse_hex_32(tok["alice_secret_hex"].as_str().expect("alice_secret_hex")),
+        parse_hex_32(tok["bob_secret_hex"].as_str().expect("bob_secret_hex")),
     )
+}
+
+fn assert_no_handshake_discovery_log(
+    statement: &node_verifier::v3::TxPublicInputs,
+    hs_addr: [u8; 32],
+    token_addr: [u8; 32],
+    recipient_addr: [u8; 32],
+) {
+    let dt = keyed_hash(names::HANDSHAKE_DISCOVERY_TAG, &[recipient_addr]);
+    let leaked_hs = keyed_hash(names::PRIVATE_LOG_FIRST_FIELD, &[hs_addr, dt]);
+    let leaked_tok = keyed_hash(names::PRIVATE_LOG_FIRST_FIELD, &[token_addr, dt]);
+    for g in [G_LOG_NR, G_LOG_RV] {
+        for item in &statement.groups[g] {
+            if let Item::Log(flds) = item {
+                let first = flds.first().copied().expect("log must have first field");
+                assert_ne!(
+                    first, leaked_hs,
+                    "§8.10 privacy leak: HandshakeRegistry discovery log emitted for bob_addr"
+                );
+                assert_ne!(
+                    first, leaked_tok,
+                    "§8.10 privacy leak: Token discovery log emitted with HANDSHAKE_DISCOVERY_TAG(bob_addr)"
+                );
+                assert_ne!(
+                    first, dt,
+                    "§8.10 privacy leak: raw HANDSHAKE_DISCOVERY_TAG(bob_addr) emitted"
+                );
+                assert_ne!(
+                    flds.len(),
+                    37,
+                    "§8.10 privacy leak: unexpected 37-field packed ML-KEM ciphertext log emitted"
+                );
+            }
+        }
+    }
 }
 
 #[test]
 fn token_transfer_default_zk_and_non_zk_and_tamper_rejected() {
-    let (init_bal, amt, expected_chg) = load_token_vectors();
+    let (init_bal, amt, expected_chg, alice_secret, _bob_secret) = load_token_vectors();
     let params = TokenTransferParams::default();
     assert_eq!(params.initial_balance, init_bal);
     assert_eq!(params.amount, amt);
 
-    // Check wallet-side AES-256-CBC note decryption & ML-KEM ciphertext log presence from public statement.
+    // Check wallet-side AES-256-CBC note decryption & ABSENCE of recipient-revealing discovery log.
     let prep_tx = prepare_token_transfer_with_fault(&params, TokenFault::None)
         .expect("prepare default token transfer");
+    // Verify Alice's leanSPHINCS key was loaded from vectors.json.
+    let expected_alice_pk =
+        leansphincs::SigningKey::from_seed(&alice_secret, leansphincs::Profile::Standard)
+            .verifying_key()
+            .to_bytes()
+            .to_vec();
+    assert_eq!(prep_tx.sender_pk_hex, hex_encode(&expected_alice_pk));
+
     let sh_tok = keyed_hash(
         names::HANDSHAKE_SHARED_SECRET,
         &[prep_tx.mlkem_shared, prep_tx.token_addr],
@@ -76,17 +131,13 @@ fn token_transfer_default_zk_and_non_zk_and_tamper_rejected() {
     let decrypted_chg_amt = u128::from_le_bytes(chg_pt[32..48].try_into().unwrap());
     assert_eq!(decrypted_chg_amt, u128::from(expected_chg));
 
-    let dt = keyed_hash(names::HANDSHAKE_DISCOVERY_TAG, &[prep_tx.recipient_addr]);
-    let ct_first = keyed_hash(names::PRIVATE_LOG_FIRST_FIELD, &[prep_tx.hs_addr, dt]);
-    let ct_log = prep_tx.prepared.statement.groups[4]
-        .iter()
-        .find_map(|it| match it {
-            Item::Log(flds) if flds.first() == Some(&ct_first) => Some(flds),
-            _ => None,
-        })
-        .expect("ML-KEM-768 ciphertext log present in v3 statement");
-    let (_, ct_bytes) = unpack_log_cells(ct_log, 68).expect("unpack ML-KEM-768 ciphertext");
-    assert_eq!(ct_bytes.as_slice(), &prep_tx.mlkem_ct);
+    // §8.10: ZERO HANDSHAKE_DISCOVERY_TAG(bob_addr) discovery log emitted anywhere!
+    assert_no_handshake_discovery_log(
+        &prep_tx.prepared.statement,
+        prep_tx.hs_addr,
+        prep_tx.token_addr,
+        prep_tx.recipient_addr,
+    );
 
     let expected_digest = hex_encode(&prep_tx.prepared.digest);
 
@@ -104,9 +155,16 @@ fn token_transfer_default_zk_and_non_zk_and_tamper_rejected() {
         assert!(res.metrics.logs_count >= 3);
         assert_eq!(res.sender_pk_hex.len(), 72); // 36-byte leanSPHINCS pk
 
-        // Decode statement bytes and confirm nullifier + note hashes are published.
+        // Decode statement bytes and confirm nullifier + note hashes + ZERO discovery log.
         let decoded = decode(&res.metrics.statement_bytes).expect("decode v3 statement");
         assert_eq!(decoded.groups[4].len(), res.metrics.logs_count);
+        assert_eq!(res.metrics.logs_count, 3, "expected 3 encrypted logs (hs_val self + recipient + change), no discovery log");
+        assert_no_handshake_discovery_log(
+            &decoded,
+            prep_tx.hs_addr,
+            prep_tx.token_addr,
+            prep_tx.recipient_addr,
+        );
         assert!(res.metrics.nullifiers.contains(&res.spend_nullifier));
         assert!(res.metrics.note_hashes.contains(&res.recipient_note_hash));
         assert!(res.metrics.note_hashes.contains(&res.change_note_hash));

@@ -1,20 +1,44 @@
 //! Scenario 1: PQ Private Token Transfer under fixed Ring-0 `KERNEL_VK`.
 //!
-//! Executes the real 5-contract `mike_units()` call graph:
+//! Executes the privacy-preserving 4-contract `mike_units()` call graph (offchain-agreed secret
+//! route, `tok_hs_mode: known = 1, seq_idx = 0`):
 //! 1. `acct_signed` (`EntryAbi::Fixed`, verbatim `leansphincs.py` / `SLH-DSA-Keccak256-128s`)
 //! 2. `fpc_pay` (`EntryAbi::Buffer`, `ECALL_SET_FEE_PAYER`, height-42 Fee Juice Merkle proof, `ECALL_END_SETUP`)
-//! 3. `tok_xfer` (`EntryAbi::Buffer`, height-42 note Merkle proof, 128-bit balance conservation,
-//!    spend nullifier, recipient & change notes, `ECALL_EMIT_LOG` encrypted note logs)
-//! 4. `hs_new` (`EntryAbi::Buffer`, verbatim `ml_kem.py` ML-KEM-768 encapsulation, sequence nullifier,
-//!    AES-256-CBC self log, 37-field packed ML-KEM-768 ciphertext discovery log)
-//! 5. `kr_get` (`EntryAbi::Buffer`, `ECALL_STATICCALL_BUFFER`, height-40 `public_data_tree` indexed
-//!    Merkle proof authenticating recipient's ML-KEM-768 encapsulation key)
+//! 3. `tok_xfer` (`EntryAbi::Buffer`, reused verbatim from `aztec-zkvm` `mike_units()`:
+//!    height-42 note Merkle proof, 128-bit balance conservation, spend nullifier, recipient &
+//!    change notes, sequence nullifier, `ECALL_EMIT_LOG` AES-256-CBC encrypted note logs)
+//! 4. `hs_val` (`EntryAbi::Buffer`, validates a pre-settled offchain-agreed `HandshakeNote`,
+//!    checks domain-separated `(sh_tok, so_tok)` bound to `tok_xfer`, rotates the note, and emits
+//!    an AES-256-CBC self-log)
+//!
+//! ## Privacy Fix (§8.10)
+//! Rather than calling `hs_new` (which emits a recipient-revealing
+//! `HANDSHAKE_DISCOVERY_TAG(bob_addr)` log derived solely from `(hs_addr, bob_addr)`), this
+//! scenario uses `tok_xfer`'s `known = 1` offchain-agreed secret route (`hs_val` with a
+//! pre-settled `HandshakeNote`). **Zero** `HANDSHAKE_DISCOVERY_TAG(bob_addr)` discovery logs are
+//! emitted on-chain, while recipient and change notes remain AES-256-CBC encrypted.
+//!
+//! ## Verbatim `aztec-zkvm` `mike_units()` Enforcement & Host Checks
+//! Because `aztec-zkvm` is reused read-only/verbatim:
+//! - `tok_xfer` enforces `sum(inputs) >= amount` (`borrow == 0` in 128-bit subtraction), NOT
+//!   `amount > 0` in-circuit. **This host enforces `params.amount > 0`** in
+//!   [`prepare_token_transfer_with_fault`].
+//! - `tok_xfer` does NOT bind `hsw[1..2]` (`hs_addr`) to an immutable or protocol-committed
+//!   `HandshakeRegistry` address in-circuit: in `known = 1, seq_idx = 0` mode it invokes the
+//!   witness-supplied `hs_addr` via `ECALL_CALL_BUFFER` targeting `SEL_HS_VALIDATE` (and in
+//!   `seq_idx > 0` mode `tok_hs_check_nf` does not reference `hs_addr` at all). This host pins
+//!   `hs_addr` to the derived `HandshakeRegistry` (`hs_val`) contract address.
+//! - `hs_val` enforces that the spent `HandshakeNote` matches `(sender, recipient)` and that
+//!   `(sh_tok, so_tok)` match the domain-separated hashes of the note's secrets bound to `caller`
+//!   (`tok_addr`).
 //!
 //! Uses pure-Rust FIPS-202 (on `keccak256::keccak_f`), FIPS-203 ML-KEM-768 (`keygen_ek` +
-//! `encaps_deterministic`), and FIPS-197 AES-256-CBC so it compiles cleanly on both `x86_64` and
-//! `wasm32-unknown-unknown` with zero extra crate dependencies and `OP_MULMOD == 0`.
+//! `encaps_deterministic`, run offchain only to derive the pre-agreed shared secret), and
+//! FIPS-197 AES-256-CBC so it compiles cleanly on both `x86_64` and `wasm32-unknown-unknown`
+//! with zero extra crate dependencies and `OP_MULMOD == 0`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use isa::Program;
 use leansphincs::{Profile, SigningKey};
@@ -23,18 +47,17 @@ use pq1::names;
 use primitives::field::F128;
 use ring_kernel::kernel::kernel_program_for_units;
 use ring_kernel::mike_bench::dsl::{
-    BALANCES_SLOT, HANDSHAKES_SLOT, KEY_REGISTRY_ADDR_U64, KEY_REGISTRY_PROTOCOL_SLOT,
-    ML_KEM_768_KEYS_SLOT, MLKEM_CT_CELLS, MLKEM_PK_BYTES, MLKEM_PK_CELLS, SEL_ACCT_PASS,
-    SEL_ACCT_SIGNED, SEL_FPC_PAY_FEE, SEL_HS_HANDSHAKE, SEL_KR_GET_KEY, SEL_TOKEN_TRANSFER,
-    mike_units,
+    BALANCES_SLOT, HANDSHAKES_SLOT, MLKEM_PK_BYTES, SEL_ACCT_PASS, SEL_ACCT_SIGNED,
+    SEL_FPC_PAY_FEE, SEL_HS_HANDSHAKE, SEL_HS_VALIDATE, SEL_TOKEN_TRANSFER, mike_units,
 };
 use ring_kernel::replay::ReplayBuilder;
 use ring_kernel::state::{Field, GENESIS_PROTOCOL, IndexedProof, PublicDataProof, StateWitness};
 use ring_kernel::{
-    ContractMetadata, EntryAbi, PreparedTransfer, TxEnvelope, Wit, build_tx_envelope_with_expiry,
+    ContractMetadata, EntryAbi, PreparedTransfer, TxEnvelope, build_tx_envelope_with_expiry,
     derive_protocol_nullifier, finish_prepared, fr_from_u64, fr_to_cells, keccak_cells_rust,
-    keyed_hash, pack_wit, prepare_sparse_contracts_with_state, sample_transfer_input,
+    keyed_hash, prepare_sparse_contracts_with_state, sample_transfer_input,
 };
+use serde_json::Value;
 use verifier::proto::{
     H_ARCHIVE, H_FN, H_L1_TO_L2, H_NOTE_HASH, H_NULLIFIER, H_PUBLIC_DATA, HF_ARCHIVE,
     HF_L1_TO_L2, HF_NOTE_HASH, HF_NULLIFIER, HF_PUBLIC_DATA,
@@ -42,15 +65,44 @@ use verifier::proto::{
 
 use crate::harness::{ProofMetrics, hex_encode, prove_and_verify_with_program};
 
-// Deterministic sender/recipient secrets matching `fixtures/crypto-vectors/vectors.json`.
-const ALICE_SECRET: [u8; 32] = [
-    0x3e, 0x24, 0x51, 0x4d, 0x40, 0x04, 0x57, 0xc7, 0x16, 0x77, 0x69, 0xd3, 0x7e, 0x4e, 0xd4, 0xec,
-    0x53, 0x59, 0xd0, 0x5e, 0x37, 0x7f, 0x74, 0xed, 0xfb, 0xd9, 0xbe, 0xa4, 0x36, 0xa6, 0xf5, 0x47,
-];
-const BOB_SECRET: [u8; 32] = [
-    0x03, 0xf0, 0xb4, 0x30, 0xf2, 0xc3, 0xb3, 0x13, 0x63, 0x73, 0xc6, 0x16, 0x3b, 0x81, 0xce, 0xdd,
-    0x7d, 0x4c, 0x9e, 0x25, 0xbd, 0x88, 0x0b, 0x42, 0xd3, 0xa3, 0xba, 0x49, 0x18, 0x46, 0x9d, 0xf0,
-];
+const VECTORS_JSON: &str = include_str!("../../../../fixtures/crypto-vectors/vectors.json");
+
+fn parse_hex_32(s: &str, name: &str) -> Result<[u8; 32], String> {
+    let hex = s.strip_prefix("0x").unwrap_or(s);
+    if hex.len() != 64 {
+        return Err(format!("{name}: expected 64 hex chars, got {}", hex.len()));
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+            .map_err(|e| format!("{name}: invalid hex at byte {i}: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// Deterministic sender/recipient secrets loaded from `fixtures/crypto-vectors/vectors.json`
+/// via `include_str!` (WASM-safe, zero runtime filesystem access).
+fn token_secrets() -> Result<([u8; 32], [u8; 32]), String> {
+    static SECRETS: OnceLock<Result<([u8; 32], [u8; 32]), String>> = OnceLock::new();
+    match SECRETS.get_or_init(|| {
+        let v: Value =
+            serde_json::from_str(VECTORS_JSON).map_err(|e| format!("parse vectors.json: {e}"))?;
+        let tok = &v["token"];
+        let alice_hex = tok["alice_secret_hex"]
+            .as_str()
+            .ok_or_else(|| "vectors.json missing token.alice_secret_hex".to_string())?;
+        let bob_hex = tok["bob_secret_hex"]
+            .as_str()
+            .ok_or_else(|| "vectors.json missing token.bob_secret_hex".to_string())?;
+        Ok((
+            parse_hex_32(alice_hex, "token.alice_secret_hex")?,
+            parse_hex_32(bob_hex, "token.bob_secret_hex")?,
+        ))
+    }) {
+        Ok(pair) => Ok(*pair),
+        Err(err) => Err(err.clone()),
+    }
+}
 
 const DEMO_NOW: u64 = 1_800_000_000;
 const DEMO_CHAIN_ID: u64 = 1;
@@ -63,7 +115,6 @@ const DEMO_MAX_FEE: u128 =
 const DOM_ARGS: u64 = 1_936_159_329;
 const DOM_ACCOUNT_SIGNED_MESSAGE: u64 = 1_836_278_625;
 const DOM_PASSWORD: u64 = 1_936_941_424;
-const DOM_STORED_PREIMAGE: u64 = 1_735_223_664;
 const ZERO_FR: Field = [0u8; 32];
 
 /// Parameters for Scenario 1 (PQ Private Token Transfer).
@@ -1003,22 +1054,6 @@ impl IndexedMerkleTree {
             value: e.value,
         }
     }
-
-    fn witness_for_ring1(&self, key: Field) -> Vec<F128> {
-        let p = self.prove(key);
-        let leaf = keyed_hash(
-            self.leaf_dom,
-            &[p.leaf.key, p.value, p.leaf.next_key, fr_from_u64(p.leaf.next_index)],
-        );
-        let mut out = pack_wit(&[
-            Wit::C(&p.leaf.key),
-            Wit::C(&p.value),
-            Wit::C(&p.leaf.next_key),
-            Wit::U(p.leaf.next_index),
-        ]);
-        out.extend(self.tree.witness(leaf, p.leaf.index));
-        out
-    }
 }
 
 fn pack_cells_canonical(tag: Field, raw_bytes: &[u8]) -> Vec<Field> {
@@ -1149,14 +1184,15 @@ pub fn prepare_token_transfer_with_fault(
         ));
     }
 
+    let (alice_secret, bob_secret) = token_secrets()?;
     let change = params.initial_balance - params.amount;
     let us = mike_units();
 
     // 1. Alice (leanSPHINCS account) derived from vectors.json `alice_secret_hex`.
-    let alice_sk = SigningKey::from_seed(&ALICE_SECRET, Profile::Standard);
+    let alice_sk = SigningKey::from_seed(&alice_secret, Profile::Standard);
     let alice_pk = alice_sk.verifying_key().to_bytes().to_vec();
     let alice_k0 = keyed_hash(names::ACCOUNT_SPHINCS_PK, &sphincs_pk_fields(&alice_pk));
-    let alice_nsk = keyed_hash(names::NPK_M, &[ALICE_SECRET]);
+    let alice_nsk = keyed_hash(names::NPK_M, &[alice_secret]);
     let alice_ivs = label_hash("alice_ivs");
 
     let alice_paths = build_fn_tree(&[(SEL_ACCT_SIGNED, EntryAbi::Fixed.program_id(&us.acct_signed))]);
@@ -1173,7 +1209,7 @@ pub fn prepare_token_transfer_with_fault(
     // 2. Bob (recipient) derived from vectors.json `bob_secret_hex` + `params.recipient_seed`.
     let bob_seed_hash = keyed_hash(
         names::SECRET_HASH,
-        &[BOB_SECRET, fr_from_u64(params.recipient_seed)],
+        &[bob_secret, fr_from_u64(params.recipient_seed)],
     );
     let bob_pwd_hash = keccak_raw_bytes_dom(DOM_PASSWORD, &bob_seed_hash);
     let bob_k0 = keyed_hash(names::ACCOUNT_PWD, &[bob_pwd_hash, ZERO_FR]);
@@ -1188,7 +1224,7 @@ pub fn prepare_token_transfer_with_fault(
     bob_meta.keys[0] = keyed_hash(names::NPK_M, &[bob_seed_hash]);
     bob_meta.keys[4] = bob_k0;
 
-    // 3. FPC, Token, HandshakeRegistry, KeyRegistry metadata & addresses.
+    // 3. FPC, Token, and HandshakeRegistry (`hs_val`) metadata & addresses.
     let pid_buf = |u: &isa::PagedProgram| EntryAbi::Buffer.program_id(u);
     let fpc_paths = build_fn_tree(&[(SEL_FPC_PAY_FEE, pid_buf(&us.fpc_pay))]);
     let fpc_meta = contract_meta_for(
@@ -1208,36 +1244,29 @@ pub fn prepare_token_transfer_with_fault(
         label_hash("tok_salt"),
     );
 
-    let hs_paths = build_fn_tree(&[(SEL_HS_HANDSHAKE, pid_buf(&us.hs_new))]);
+    // Register both selectors in HandshakeRegistry's function tree to match `aztec-zkvm` `world.rs`.
+    let hs_paths = build_fn_tree(&[
+        (SEL_HS_HANDSHAKE, pid_buf(&us.hs_new)),
+        (SEL_HS_VALIDATE, pid_buf(&us.hs_val)),
+    ]);
     let hs_meta = contract_meta_for(
         EntryAbi::Buffer,
-        SEL_HS_HANDSHAKE,
-        hs_paths[0].clone(),
+        SEL_HS_VALIDATE,
+        hs_paths[1].clone(),
         0,
         label_hash("hs_salt"),
-    );
-
-    let kr_paths = build_fn_tree(&[(SEL_KR_GET_KEY, pid_buf(&us.kr_get))]);
-    let kr_meta = contract_meta_for(
-        EntryAbi::Buffer,
-        SEL_KR_GET_KEY,
-        kr_paths[0].clone(),
-        KEY_REGISTRY_PROTOCOL_SLOT,
-        label_hash("kr_salt"),
     );
 
     let alice_addr = derive_contract_address(&us.acct_signed, &alice_meta);
     let bob_addr = derive_contract_address(&us.acct_pass, &bob_meta);
     let fpc_addr = derive_contract_address(&us.fpc_pay, &fpc_meta);
     let tok_addr = derive_contract_address(&us.tok_xfer, &tok_meta);
-    let hs_addr = derive_contract_address(&us.hs_new, &hs_meta);
-    let kr_derived_addr = derive_contract_address(&us.kr_get, &kr_meta);
+    let hs_addr = derive_contract_address(&us.hs_val, &hs_meta);
 
-    let mut protocol_table = *GENESIS_PROTOCOL;
-    protocol_table[usize::from(KEY_REGISTRY_PROTOCOL_SLOT) - 1] = kr_derived_addr;
+    let protocol_table = *GENESIS_PROTOCOL;
     let protocol_contracts_hash = keyed_hash(names::PROTOCOL_CONTRACTS, &protocol_table);
 
-    // 4. Recipient ML-KEM-768 encapsulation key registered in `public_data_tree`.
+    // 4. Offchain-agreed ML-KEM-768 shared secret (NO on-chain `HANDSHAKE_DISCOVERY_TAG` log).
     let bob_d = keyed_hash(names::SECRET_HASH, &[bob_seed_hash, fr_from_u64(0x4d4c_4b45)]);
     let bob_z = keyed_hash(names::SECRET_HASH, &[bob_seed_hash, fr_from_u64(0x4d4c_4b5a)]);
     let mut recipient_mlkem_seed = [0u8; 64];
@@ -1247,24 +1276,25 @@ pub fn prepare_token_transfer_with_fault(
     let recipient_mlkem_ek = bob_mlkem_ek_arr.to_vec();
     assert_eq!(recipient_mlkem_ek.len(), MLKEM_PK_BYTES as usize);
 
-    let mut public_data_tree = IndexedMerkleTree::new(
+    let m_rand = keyed_hash(
+        names::SECRET_HASH,
+        &[label_hash("mlkem_m"), fr_from_u64(params.recipient_seed)],
+    );
+    let (mlkem_ct, mlkem_shared) = mlkem768::encaps_deterministic(&bob_mlkem_ek_arr, &m_rand)?;
+    let sh: Field = mlkem_shared;
+    let so_rand = label_hash("hs_sender_secret");
+    let hs_old_rand = label_hash("hs_old_note_rand");
+    let note_rand = label_hash("hs_note_rand");
+
+    let public_data_tree = IndexedMerkleTree::new(
         H_PUBLIC_DATA as usize,
         names::PUBLIC_DATA_LEAF,
         names::PUBLIC_DATA_NODE,
         true,
     );
-    let kr_proto_addr = fr_from_u64(KEY_REGISTRY_ADDR_U64);
-    let kr_map_slot = keyed_hash(
-        names::PUBLIC_STORAGE_MAP_SLOT,
-        &[fr_from_u64(ML_KEM_768_KEYS_SLOT), bob_addr],
-    );
-    let kr_leaf_slot = keyed_hash(names::PUBLIC_LEAF_SLOT, &[kr_proto_addr, kr_map_slot]);
-    public_data_tree.insert_or_update(
-        kr_leaf_slot,
-        keccak_raw_bytes_dom(DOM_STORED_PREIMAGE, &recipient_mlkem_ek),
-    );
 
-    // 5. Settled note_hash_tree containing Alice's token note and exact-fee wFJ note.
+    // 5. Settled note_hash_tree containing Alice's token note, exact-fee wFJ note, and the
+    //    pre-agreed offchain HandshakeNote (no `hs_new` / no `HANDSHAKE_DISCOVERY_TAG` log!).
     let mut note_tree = SparseMerkleTree::new(H_NOTE_HASH as usize, names::NOTE_HASH_NODE);
     let mut nullifier_tree = IndexedMerkleTree::new(
         H_NULLIFIER as usize,
@@ -1292,6 +1322,22 @@ pub fn prepare_token_transfer_with_fault(
         DEMO_MAX_FEE,
     );
 
+    let hs_old_nf_init = label_hash("hs_old_nf");
+    nullifier_tree.insert_or_update(hs_old_nf_init, ZERO_FR);
+    let hs_sl = keyed_hash(
+        names::HANDSHAKE_SLOT,
+        &[fr_from_u64(HANDSHAKES_SLOT), bob_addr, alice_addr],
+    );
+    let hs_old_d = keyed_hash(
+        names::HANDSHAKE_NOTE_HASH,
+        &[hs_sl, alice_addr, bob_addr, sh, so_rand],
+    );
+    let hs_old_inner = keyed_hash(names::HANDSHAKE_NOTE_HASH, &[hs_old_d, hs_old_rand]);
+    let hs_old_siloed = keyed_hash(names::SILOED_NOTE_HASH, &[hs_addr, hs_old_inner]);
+    let hs_old_nonce = keyed_hash(names::NOTE_HASH_NONCE, &[hs_old_nf_init, hs_old_siloed]);
+    let hs_old_unique = keyed_hash(names::UNIQUE_NOTE_HASH, &[hs_old_nonce, hs_old_siloed]);
+    let hs_old_idx = note_tree.append(hs_old_unique);
+
     let mut header = [ZERO_FR; HEADER_FIELDS];
     header[HF_ARCHIVE] = archive_tree.root();
     header[HF_L1_TO_L2] = l1_to_l2_tree.root();
@@ -1304,13 +1350,12 @@ pub fn prepare_token_transfer_with_fault(
     header[14] = fr_from_u64(100);
     header[16] = fr_from_u64(DEMO_NOW);
 
-    // 6. Prepare Ring-1 contract units under fixed Ring-0 KERNEL_VK.
+    // 6. Prepare 4 Ring-1 contract units under fixed Ring-0 KERNEL_VK.
     let unit_specs = [
         (&us.acct_signed, &alice_meta),
         (&us.fpc_pay, &fpc_meta),
         (&us.tok_xfer, &tok_meta),
-        (&us.hs_new, &hs_meta),
-        (&us.kr_get, &kr_meta),
+        (&us.hs_val, &hs_meta),
     ];
     let loaded_units: Vec<_> = unit_specs
         .iter()
@@ -1416,7 +1461,7 @@ pub fn prepare_token_transfer_with_fault(
         .map(|c| f128_from_le(c))
         .collect();
 
-    // 8. Replay Ring-0 side effects: FPC -> END_SETUP -> Token -> Handshake(ML-KEM-768) -> KeyRegistry.
+    // 8. Replay Ring-0 side effects: FPC -> END_SETUP -> Token -> HandshakeRegistry::validate (known=1, seq_idx=0).
     let mut replay = ReplayBuilder::new(proto_nf);
     let mut extra: Vec<(String, Vec<Vec<F128>>)> = vec![
         ("acct_args".into(), vec![acct_args]),
@@ -1424,7 +1469,7 @@ pub fn prepare_token_transfer_with_fault(
         ("sphincs_sig".into(), vec![sig_cells]),
     ];
 
-    let call_slots: Vec<u64> = vec![1, 2, 3, 4];
+    let call_slots: Vec<u64> = vec![1, 2, 3];
     let key_owner = vec![vec![f(0)], vec![f(0)], vec![f(0)]];
     let master_secret = vec![words(alice_nsk), words(alice_nsk), words(alice_nsk)];
 
@@ -1501,73 +1546,49 @@ pub fn prepare_token_transfer_with_fault(
     let rec_unique = replay.emit_note(tok_addr, to_inner);
     let chg_unique = replay.emit_note(tok_addr, ch_inner);
 
+    // Non-revealing offchain-agreed secret route (`known = 1`, `seq_idx = 0`):
+    // validates the pre-settled `HandshakeNote` via `hs_val` with ZERO `HANDSHAKE_DISCOVERY_TAG` log.
+    let sh_tok = keyed_hash(names::HANDSHAKE_SHARED_SECRET, &[sh, tok_addr]);
+    let so_tok = keyed_hash(names::HANDSHAKE_SENDER_SECRET, &[so_rand, tok_addr]);
     let hs_c = fr_to_cells(&hs_addr);
+    let sht_c = fr_to_cells(&sh_tok);
+    let sot_c = fr_to_cells(&so_tok);
     extra.push((
         "tok_hs_mode".into(),
         vec![vec![
-            F128::ZERO,
+            f(1),
             hs_c[0],
             hs_c[1],
-            F128::ZERO,
-            F128::ZERO,
-            F128::ZERO,
-            F128::ZERO,
+            sht_c[0],
+            sht_c[1],
+            sot_c[0],
+            sot_c[1],
         ]],
     ));
+    extra.push(("tok_seq_idx".into(), vec![vec![f(0)]]));
 
-    // -- HandshakeRegistry::handshake (slot 3) + KeyRegistry::get_key (slot 4) --
-    let hs_sk = keyed_hash(names::NSK_APP, &[alice_nsk, hs_addr]);
-    extra.push(("hs_note_count".into(), vec![vec![f(1)]]));
-    let hs_sl = keyed_hash(
-        names::HANDSHAKE_SLOT,
-        &[fr_from_u64(HANDSHAKES_SLOT), bob_addr, alice_addr],
-    );
-    let inil = keyed_hash(names::HANDSHAKE_INIT_NULLIFIER, &[hs_sl, hs_sk]);
-    let _ = replay.emit_nullifier(hs_addr, inil);
-
-    let kr_pd_wit = public_data_tree.witness_for_ring1(kr_leaf_slot);
-    extra.push(("kr_pd_wit".into(), vec![kr_pd_wit]));
-    let pk_cells_kr: Vec<F128> = recipient_mlkem_ek
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .map(|c| f128_from_le(c))
+    // -- HandshakeRegistry::validate (slot 3): spend pre-settled offchain HandshakeNote & rotate --
+    let hs_old_cells: Vec<F128> = [&alice_addr, &bob_addr, &sh, &so_rand, &hs_old_rand]
+        .into_iter()
+        .flat_map(fr_to_cells)
         .collect();
-    assert_eq!(pk_cells_kr.len(), MLKEM_PK_CELLS);
-    extra.push(("kr_pk".into(), vec![pk_cells_kr]));
-
-    let m_rand = keyed_hash(
-        names::SECRET_HASH,
-        &[label_hash("mlkem_m"), fr_from_u64(params.recipient_seed)],
-    );
-    let so_rand = label_hash("hs_sender_secret");
-    let note_rand = label_hash("hs_note_rand");
+    assert_eq!(hs_old_cells.len(), 10);
+    extra.push(("hs_old_note".into(), vec![hs_old_cells]));
+    extra.push(("hs_nonce".into(), vec![fr_to_cells(&hs_old_nonce).to_vec()]));
+    extra.push(("hs_sibs".into(), vec![note_tree.witness(hs_old_unique, hs_old_idx)]));
     extra.push((
         "hs_random".into(),
-        vec![vec![
-            fr_to_cells(&m_rand)[0],
-            fr_to_cells(&m_rand)[1],
-            fr_to_cells(&so_rand)[0],
-            fr_to_cells(&so_rand)[1],
-            fr_to_cells(&note_rand)[0],
-            fr_to_cells(&note_rand)[1],
-        ]],
+        vec![vec![fr_to_cells(&note_rand)[0], fr_to_cells(&note_rand)[1]]],
     ));
 
-    let (mlkem_ct, mlkem_shared) = mlkem768::encaps_deterministic(&bob_mlkem_ek_arr, &m_rand)?;
-    let sh: Field = mlkem_shared;
+    let hs_sk = keyed_hash(names::NSK_APP, &[alice_nsk, hs_addr]);
+    let hs_old_nf = keyed_hash(names::NOTE_NULLIFIER, &[hs_old_unique, hs_sk]);
+    let _ = replay.emit_nullifier(hs_addr, hs_old_nf);
 
-    let hssn = keyed_hash(names::HANDSHAKE_SECRET_NULLIFIER, &[sh]);
-    let _ = replay.emit_nullifier(hs_addr, hssn);
-
-    let hs_d = keyed_hash(
-        names::HANDSHAKE_NOTE_HASH,
-        &[hs_sl, alice_addr, bob_addr, sh, so_rand],
-    );
-    let hs_inner = keyed_hash(names::HANDSHAKE_NOTE_HASH, &[hs_d, note_rand]);
+    let hs_inner = keyed_hash(names::HANDSHAKE_NOTE_HASH, &[hs_old_d, note_rand]);
     let hs_unique = replay.emit_note(hs_addr, hs_inner);
 
-    // `self_log_secret` consumption order: first `hs_new`, then `tok_xfer` change note.
+    // `self_log_secret` consumption order: first `hs_val`, then `tok_xfer` change note.
     let sec_hs = keyed_hash(names::SELF_LOG_SECRET, &[alice_ivs, hs_addr]);
     let sec_tok = keyed_hash(names::SELF_LOG_SECRET, &[alice_ivs, tok_addr]);
     let self_log_secret_stream = vec![
@@ -1582,15 +1603,7 @@ pub fn prepare_token_transfer_with_fault(
     let hs_log_fields = host_encrypt_note_log(sec_hs, 0, &hs_pt_cells);
     replay.emit_log(hs_addr, &hs_log_fields, &[], Some(hs_unique));
 
-    let dt = keyed_hash(names::HANDSHAKE_DISCOVERY_TAG, &[bob_addr]);
-    let ct_fields = pack_cells_canonical(dt, &mlkem_ct);
-    assert_eq!(ct_fields.len(), 37);
-    assert!(MLKEM_CT_CELLS == 68);
-    replay.emit_log(hs_addr, &ct_fields, &[], None);
-
-    // Back in `tok_xfer`: sequence nullifier + recipient log (ML-KEM secret) + change self-log.
-    let sh_tok = keyed_hash(names::HANDSHAKE_SHARED_SECRET, &[sh, tok_addr]);
-    let so_tok = keyed_hash(names::HANDSHAKE_SENDER_SECRET, &[so_rand, tok_addr]);
+    // Back in `tok_xfer`: sequence nullifier + recipient log (offchain-agreed secret) + change self-log.
     let qn = keyed_hash(
         names::SEQUENCE_NULLIFIER,
         &[alice_addr, bob_addr, sh_tok, so_tok, ZERO_FR],
@@ -1740,8 +1753,9 @@ pub fn execute_token_transfer_with_fault(
 /// Prove and independently verify Scenario 1 (PQ Private Token Transfer) under fixed `KERNEL_VK`.
 ///
 /// Enforces:
-/// - `0 < params.amount <= params.initial_balance`
-/// - real `leanSPHINCS` (`SLH-DSA-Keccak256-128s`) + `fpc_pay` + `tok_xfer` + `ML-KEM-768` + `AES-256-CBC`
+/// - `0 < params.amount <= params.initial_balance` (host-enforced; see module doc for verbatim `tok_xfer` scope)
+/// - real `leanSPHINCS` (`SLH-DSA-Keccak256-128s`) + `fpc_pay` + `tok_xfer` (`known = 1, seq_idx = 0`)
+///   + `hs_val` (offchain-agreed secret, zero `HANDSHAKE_DISCOVERY_TAG` log) + `AES-256-CBC`
 /// - both `ring_kernel` verification AND `node_verifier::Registry::verify_tx`
 /// - `OP_MULMOD == 0`
 /// - rejection of 1-byte tampered statement and 1-byte tampered proof.
