@@ -1,16 +1,29 @@
 /// <reference lib="webworker" />
-import type { PqWorkerMessage, PqWorkerRequest, ScenarioId } from '../types';
+import type { PqStageId, PqWorkerMessage, PqWorkerRequest, ScenarioId } from '../types';
 
 interface PqWasmModule {
   default: (moduleOrPath?: unknown) => Promise<unknown>;
   initThreadPool: (numThreads: number) => Promise<unknown>;
   initThreads: (n: number) => number;
+  warmupProver: () => string;
   lastPanic: () => string;
   ping: () => string;
   wasmMemoryBytes: () => number;
-  proveTokenTransfer: (paramsJson: string, zk: boolean) => RawPqProveResult;
-  proveEthSigClaim: (paramsJson: string, zk: boolean) => RawPqProveResult;
-  proveZkPassportClaim: (paramsJson: string, zk: boolean) => RawPqProveResult;
+  proveTokenTransfer: (
+    paramsJson: string,
+    zk: boolean,
+    onStage?: (stage: string) => void,
+  ) => RawPqProveResult;
+  proveEthSigClaim: (
+    paramsJson: string,
+    zk: boolean,
+    onStage?: (stage: string) => void,
+  ) => RawPqProveResult;
+  proveZkPassportClaim: (
+    paramsJson: string,
+    zk: boolean,
+    onStage?: (stage: string) => void,
+  ) => RawPqProveResult;
   verifyPqTx: (
     statementBytes: Uint8Array,
     proofBytes: Uint8Array,
@@ -48,6 +61,9 @@ const ctx = self as unknown as DedicatedWorkerGlobalScope;
 
 let activeBaseUrl = new URL('../', self.location.href).href;
 let wasmModPromise: Promise<{ mod: PqWasmModule; threads: number }> | null = null;
+let warmPromise: Promise<{ mod: PqWasmModule; threads: number }> | null = null;
+let warmReady = false;
+
 const lastArtifacts = new Map<
   ScenarioId,
   { statementBytes: Uint8Array; proofBytes: Uint8Array; zk: boolean }
@@ -72,18 +88,33 @@ function formatError(err: unknown, mod?: PqWasmModule): string {
   return base;
 }
 
-async function ensureWasm(requestId: number, scenario: ScenarioId, requestedThreads?: number) {
+function stageDescription(scenario: ScenarioId, stage: PqStageId): string {
+  if (stage === 'prepare') {
+    if (scenario === 'token') {
+      return 'Signing the transfer with a post-quantum signature and preparing note proofs';
+    }
+    if (scenario === 'eth_sig') {
+      return 'Signing the transaction and preparing the Ethereum signature inputs';
+    }
+    return 'Signing the transaction and preparing the RSA-2048 passport verification inputs';
+  }
+  if (stage === 'prove') {
+    if (scenario === 'token') {
+      return 'Executing the private transfer in the zkVM and generating the post-quantum proof';
+    }
+    if (scenario === 'eth_sig') {
+      return 'Verifying the secp256k1 signature in the zkVM and generating the post-quantum proof';
+    }
+    return 'Verifying the RSA-2048 passport signature in the zkVM and generating the post-quantum proof';
+  }
+  return 'Checking the proof locally against the protocol verification key';
+}
+
+async function ensureWasm(requestedThreads?: number) {
   if (!wasmModPromise) {
     wasmModPromise = (async () => {
       const jsUrl = new URL('pq-wasm/pq_demo_wasm.js', activeBaseUrl).href;
       const wasmUrl = new URL('pq-wasm/pq_demo_wasm_bg.wasm', activeBaseUrl).href;
-      post({
-        type: 'status',
-        requestId,
-        scenario,
-        phase: 'init_wasm',
-        message: 'Loading prover…',
-      });
       const mod = (await import(/* @vite-ignore */ jsUrl)) as PqWasmModule;
       await mod.default({ module_or_path: wasmUrl });
 
@@ -94,13 +125,6 @@ async function ensureWasm(requestId: number, scenario: ScenarioId, requestedThre
 
       let activeThreads = 1;
       if (canThread) {
-        post({
-          type: 'status',
-          requestId,
-          scenario,
-          phase: 'init_wasm',
-          message: 'Loading prover…',
-        });
         await mod.initThreadPool(desired);
         activeThreads = mod.initThreads(desired);
       }
@@ -113,21 +137,99 @@ async function ensureWasm(requestId: number, scenario: ScenarioId, requestedThre
   return wasmModPromise;
 }
 
+async function ensureWarmed(requestedThreads?: number) {
+  if (!warmPromise) {
+    warmPromise = (async () => {
+      const loaded = await ensureWasm(requestedThreads);
+      // Pre-compile all 3 Ring-1 contracts and KERNEL_VK in the background.
+      loaded.mod.warmupProver();
+      warmReady = true;
+      return loaded;
+    })().catch((err) => {
+      warmPromise = null;
+      warmReady = false;
+      throw err;
+    });
+  }
+  return warmPromise;
+}
+
+async function handleWarmup(requestedThreads?: number): Promise<void> {
+  if (warmReady) {
+    post({ type: 'warmup_status', ready: true, message: 'Ready' });
+    return;
+  }
+  post({
+    type: 'warmup_status',
+    ready: false,
+    message: 'Preloading post-quantum prover…',
+  });
+  try {
+    await ensureWarmed(requestedThreads);
+    post({ type: 'warmup_status', ready: true, message: 'Ready' });
+  } catch (err) {
+    post({
+      type: 'warmup_status',
+      ready: false,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 async function handleProve(msg: Extract<PqWorkerRequest, { type: 'prove' }>): Promise<void> {
   const { requestId, scenario, zk } = msg;
   let mod: PqWasmModule | undefined;
   try {
-    const loaded = await ensureWasm(requestId, scenario, msg.threads);
+    if (!warmReady) {
+      post({
+        type: 'status',
+        requestId,
+        scenario,
+        phase: 'init_wasm',
+        stageId: 'prepare',
+        stageFraction: 0.15,
+        message: 'Finishing background load of the post-quantum zkVM prover…',
+      });
+    }
+
+    const loaded = await ensureWarmed(msg.threads);
+    post({ type: 'warmup_status', ready: true, message: 'Ready' });
     mod = loaded.mod;
     const threadsUsed = loaded.threads;
 
-    post({
-      type: 'status',
-      requestId,
-      scenario,
-      phase: 'proving',
-      message: 'Generating proof…',
-    });
+    const onStage = (rawStage: string) => {
+      if (rawStage === 'prepare') {
+        post({
+          type: 'status',
+          requestId,
+          scenario,
+          phase: 'init_pxe',
+          stageId: 'prepare',
+          stageFraction: 0.5,
+          message: stageDescription(scenario, 'prepare'),
+        });
+      } else if (rawStage === 'prove') {
+        post({
+          type: 'status',
+          requestId,
+          scenario,
+          phase: 'proving',
+          stageId: 'prove',
+          stageFraction: 0.25,
+          message: stageDescription(scenario, 'prove'),
+        });
+      } else if (rawStage === 'verify') {
+        post({
+          type: 'status',
+          requestId,
+          scenario,
+          phase: 'verifying',
+          stageId: 'verify',
+          stageFraction: 0.5,
+          message: stageDescription(scenario, 'verify'),
+        });
+      }
+    };
 
     let raw: RawPqProveResult;
     if (scenario === 'token') {
@@ -135,7 +237,7 @@ async function handleProve(msg: Extract<PqWorkerRequest, { type: 'prove' }>): Pr
         amount: msg.token?.amount ?? 250,
         recipient_seed: msg.token?.recipientSeed ?? 1,
       });
-      raw = mod.proveTokenTransfer(paramsJson, zk);
+      raw = mod.proveTokenTransfer(paramsJson, zk, onStage);
     } else if (scenario === 'eth_sig') {
       const es = msg.ethSig;
       const paramsJson = es
@@ -148,27 +250,15 @@ async function handleProve(msg: Extract<PqWorkerRequest, { type: 'prove' }>): Pr
             nonce: es.nonce,
           })
         : '{}';
-      raw = mod.proveEthSigClaim(paramsJson, zk);
+      raw = mod.proveEthSigClaim(paramsJson, zk, onStage);
     } else {
-      raw = mod.proveZkPassportClaim('{}', zk);
+      raw = mod.proveZkPassportClaim('{}', zk, onStage);
     }
 
-    // Clone raw bytes so they persist cleanly for tamper tests.
+    // Clone raw bytes so they persist cleanly for optional tamper tests.
     const stmtCopy = new Uint8Array(raw.statementBytes);
     const proofCopy = new Uint8Array(raw.proofBytes);
     lastArtifacts.set(scenario, { statementBytes: stmtCopy, proofBytes: proofCopy, zk });
-
-    post({
-      type: 'status',
-      requestId,
-      scenario,
-      phase: 'verifying',
-      message: 'Verifying proof…',
-    });
-
-    const tVerify = performance.now();
-    const standalone = mod.verifyPqTx(stmtCopy, proofCopy, zk);
-    const standaloneVerifyMs = performance.now() - tVerify;
 
     post({
       type: 'prove_ok',
@@ -176,7 +266,7 @@ async function handleProve(msg: Extract<PqWorkerRequest, { type: 'prove' }>): Pr
       result: {
         scenario,
         proveMs: raw.proveMs,
-        verifyMs: standaloneVerifyMs > 0 ? standaloneVerifyMs : raw.verifyMs,
+        verifyMs: raw.verifyMs,
         proofBytesLen: raw.proofBytesLen,
         peakWasmBytes: raw.peakWasmBytes,
         cycles: raw.cycles,
@@ -190,9 +280,9 @@ async function handleProve(msg: Extract<PqWorkerRequest, { type: 'prove' }>): Pr
         noteHashes: raw.noteHashes,
         logsCount: raw.logsCount,
         vkId: raw.vkId,
-        digestHex: standalone.digestHex || raw.digestHex,
+        digestHex: raw.digestHex,
         zk: raw.zk,
-        verified: Boolean(raw.verified && standalone.verified),
+        verified: Boolean(raw.verified),
         nonZkRejectedByZkPolicy: Boolean(raw.nonZkRejectedByZkPolicy),
         threadsUsed,
         summary: raw.summary,
@@ -216,7 +306,7 @@ async function handleTamper(msg: Extract<PqWorkerRequest, { type: 'tamper' }>): 
     if (!saved) {
       throw new Error(`No PQ proof cached for scenario "${scenario}". Run Prove PQ first.`);
     }
-    const loaded = await ensureWasm(requestId, scenario);
+    const loaded = await ensureWasm();
     mod = loaded.mod;
 
     post({
@@ -285,7 +375,9 @@ ctx.onmessage = (ev: MessageEvent<PqWorkerRequest>) => {
   if (msg.baseUrl) {
     activeBaseUrl = msg.baseUrl;
   }
-  if (msg.type === 'prove') {
+  if (msg.type === 'warmup') {
+    void handleWarmup(msg.threads);
+  } else if (msg.type === 'prove') {
     void handleProve(msg);
   } else if (msg.type === 'tamper') {
     void handleTamper(msg);

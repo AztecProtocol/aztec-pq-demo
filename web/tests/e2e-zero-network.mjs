@@ -11,6 +11,7 @@ const PORT = 4179;
 const HOST = '127.0.0.1';
 const BASE_URL = `http://${HOST}:${PORT}/`;
 const SCREENSHOT_PATH = '/tmp/aztec-pq-demo-e2e.png';
+const MID_SCREENSHOT_PATH = '/tmp/aztec-pq-demo-mid-prove.png';
 const PROVE_TIMEOUT_MS = 10 * 60 * 1000;
 
 const require = createRequire(import.meta.url);
@@ -128,45 +129,78 @@ async function stopPreviewServer(child) {
   });
 }
 
-async function waitForProveDone(page, side, label) {
+async function waitForProveDone(page, side, label, captureMidPath) {
   const statusSel = `[data-testid="status-${side}"]`;
   const btnProveSel = `[data-testid="btn-prove-${side}"]`;
   const start = Date.now();
   let lastStatus = '';
   let sawBusy = false;
+  let sawProgressBar = false;
+  let sawElapsed = false;
+  let capturedMid = false;
 
   while (Date.now() - start < PROVE_TIMEOUT_MS) {
     const state = await page.evaluate(
-      ({ statusSel, btnProveSel }) => {
+      ({ statusSel, btnProveSel, side }) => {
         const el = document.querySelector(statusSel);
         const btn = document.querySelector(btnProveSel);
+        const bar = document.querySelector(`[data-testid="progress-${side}"]`);
+        const elapsed = document.querySelector(`[data-testid="elapsed-${side}"]`);
+        const desc = document.querySelector(`[data-testid="stage-desc-${side}"]`);
+        const slots = bar ? bar.querySelectorAll('.stage-slot').length : 0;
+        const colors = bar
+          ? Array.from(bar.querySelectorAll('.stage-fill')).map((f) => getComputedStyle(f).backgroundColor)
+          : [];
         return {
           phase: el?.getAttribute('data-phase') ?? '',
           text: el?.textContent?.trim() ?? '',
+          desc: desc?.textContent?.trim() ?? '',
+          elapsed: elapsed?.textContent?.trim() ?? '',
+          slots,
+          distinctColors: new Set(colors).size,
           busy: Boolean(btn?.hasAttribute('disabled')),
         };
       },
-      { statusSel, btnProveSel },
+      { statusSel, btnProveSel, side },
     );
     if (state.busy || (state.phase && state.phase !== 'idle' && state.phase !== 'verified')) {
       sawBusy = true;
     }
-    if (state.text && state.text !== lastStatus) {
-      lastStatus = state.text;
-      console.log(`  [${label}] (${((Date.now() - start) / 1000).toFixed(1)}s) phase=${state.phase}: ${state.text}`);
+    if (state.slots > 0 && state.distinctColors === state.slots) {
+      sawProgressBar = true;
+    }
+    if (state.elapsed) {
+      sawElapsed = true;
+    }
+    if (captureMidPath && !capturedMid && state.phase === 'proving' && state.slots > 0) {
+      capturedMid = true;
+      await page.screenshot({ path: captureMidPath, fullPage: true });
+      console.log(`  [${label}] saved mid-prove screenshot to ${captureMidPath}`);
+    }
+    const statusKey = `${state.phase}|${state.text}|${state.desc}`;
+    if (statusKey !== lastStatus) {
+      lastStatus = statusKey;
+      console.log(`  [${label}] (${((Date.now() - start) / 1000).toFixed(1)}s) phase=${state.phase}: ${state.text} — ${state.desc} [${state.elapsed}]`);
     }
     if (state.phase === 'error') {
       throw new Error(`${label} failed with worker error: ${state.text}`);
     }
     if (state.phase === 'verified' && !state.busy && sawBusy) {
+      const expectedSlots = side === 'pq' ? 3 : 4;
+      if (!sawProgressBar || state.slots !== expectedSlots || state.distinctColors !== expectedSlots) {
+        throw new Error(`${label}: expected ${expectedSlots} distinct color segments, got slots=${state.slots} colors=${state.distinctColors}`);
+      }
+      if (!sawElapsed) {
+        throw new Error(`${label}: expected elapsed timer during proving`);
+      }
       return { wallMs: Date.now() - start, statusText: state.text };
     }
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(200);
   }
   throw new Error(`${label} timed out after ${PROVE_TIMEOUT_MS}ms (last status: ${lastStatus})`);
 }
 
-async function runSide(page, scenario, side) {
+async function runSide(page, scenario, side, captureMidPath) {
   const label = `${scenario}/${side}`;
   console.log(`\n=== Running ${label} ===`);
 
@@ -181,7 +215,7 @@ async function runSide(page, scenario, side) {
   );
 
   await page.click(`[data-testid="btn-prove-${side}"]`);
-  const proveInfo = await waitForProveDone(page, side, label);
+  const proveInfo = await waitForProveDone(page, side, label, captureMidPath);
   const metrics = await page.evaluate((s) => ({
     proveMs: document.querySelector(`[data-testid="${s}-prove-ms"]`)?.textContent?.trim() ?? '',
     verifyMs: document.querySelector(`[data-testid="${s}-verify-ms"]`)?.textContent?.trim() ?? '',
@@ -203,6 +237,8 @@ async function main() {
   const failed404s = [];
   const consoleErrors = [];
   const pageErrors = [];
+  const crsFetches = [];
+  let totalCrsBytes = 0;
   const results = [];
 
   let server = null;
@@ -249,10 +285,16 @@ async function main() {
       }
     });
 
-    page.on('response', (res) => {
+    page.on('response', async (res) => {
+      const u = res.url();
+      if (u.includes('/crs/')) {
+        const len = Number(res.headers()['content-length'] ?? 0);
+        crsFetches.push({ url: u, bytes: len, status: res.status() });
+        totalCrsBytes += len;
+      }
       if (res.status() >= 400) {
-        failed404s.push(`${res.status()} ${res.url()}`);
-        console.error(`[HTTP ${res.status()}] ${res.url()}`);
+        failed404s.push(`${res.status()} ${u}`);
+        console.error(`[HTTP ${res.status()}] ${u}`);
       }
     });
 
@@ -276,12 +318,40 @@ async function main() {
       throw new Error('Expected window.crossOriginIsolated === true');
     }
 
+    // Assert PQ card is on the LEFT and v6 card is on the RIGHT.
+    const pqBox = await page.locator('[data-testid="card-pq"]').boundingBox();
+    const v6Box = await page.locator('[data-testid="card-v6"]').boundingBox();
+    if (!pqBox || !v6Box || !(pqBox.x < v6Box.x)) {
+      throw new Error(`Expected PQ card left of v6 card, got pq=${JSON.stringify(pqBox)} v6=${JSON.stringify(v6Box)}`);
+    }
+    console.log(`Layout check OK: PQ left (x=${pqBox.x}) < v6 right (x=${v6Box.x})`);
+
     for (const scenario of ['token', 'eth_sig', 'zkpassport']) {
       await page.click(`[data-testid="tab-${scenario}"]`);
-      results.push(await runSide(page, scenario, 'v6'));
       results.push(await runSide(page, scenario, 'pq'));
+      results.push(
+        await runSide(page, scenario, 'v6', scenario === 'token' ? MID_SCREENSHOT_PATH : undefined),
+      );
     }
 
+    // Wait briefly to confirm background CRS fetches completed cleanly.
+    const legacyPartFetches = crsFetches.filter((f) => f.url.includes('bn254_g1.part'));
+    if (legacyPartFetches.length > 0) {
+      throw new Error(`Unexpected legacy bn254_g1.part* fetches: ${JSON.stringify(legacyPartFetches)}`);
+    }
+    if (totalCrsBytes > 6.5 * 1024 * 1024) {
+      throw new Error(`Total CRS downloaded too large: ${totalCrsBytes} bytes (expected <= 6.5 MiB)`);
+    }
+    console.log(`CRS fetches OK (${crsFetches.length} files, ${totalCrsBytes.toLocaleString()} bytes):`, crsFetches);
+
+    const summaryHeaders = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-testid="summary-table"] thead th')).map((th) =>
+        th.textContent?.trim() ?? '',
+      ),
+    );
+    if (summaryHeaders[1] !== 'PQ Prove' || summaryHeaders[2] !== 'v6 Prove') {
+      throw new Error(`Expected summary table columns PQ before v6, got: ${JSON.stringify(summaryHeaders)}`);
+    }
     const summaryRows = await page.evaluate(() => {
       const table = document.querySelector('[data-testid="summary-table"]');
       if (!table) return [];
@@ -322,6 +392,8 @@ async function main() {
       failed404s,
       consoleErrors,
       pageErrors,
+      crsFetches,
+      totalCrsBytes,
       results,
       summaryRows,
       screenshot: SCREENSHOT_PATH,

@@ -115,18 +115,22 @@ fn extract_statement_effects(statement: &node_verifier::v3::TxPublicInputs) -> (
     (note_hashes, nullifiers, logs_count)
 }
 
-fn prove_and_verify_inner<E: std::fmt::Debug>(
+fn prove_and_verify_inner<E: std::fmt::Debug, F: FnMut(&str)>(
     prep: &ring_kernel::PreparedTransfer,
     log_inv_rate: usize,
     zk: bool,
+    skip_tamper_checks: bool,
+    mut on_stage: F,
     prove_once: impl FnOnce(usize) -> Result<(Proof, isa::Stats), E>,
 ) -> Result<ProofMetrics, String> {
     let cached = cached_registry(zk)?;
 
+    on_stage("prove");
     let t_prove = web_time::Instant::now();
     let (proof, stats) = prove_once(log_inv_rate).map_err(|e| format!("prove failed: {e:?}"))?;
     let prove_ms = (t_prove.elapsed().as_secs_f64() * 1e4).round() / 10.0;
 
+    on_stage("verify");
     let t_verify = web_time::Instant::now();
     let summary = if zk {
         ring_kernel::verify_private_transfer(prep, &proof)
@@ -145,32 +149,36 @@ fn prove_and_verify_inner<E: std::fmt::Debug>(
     }
     let verify_ms = (t_verify.elapsed().as_secs_f64() * 1e4).round() / 10.0;
 
-    // Negative tamper check 1: flip 1 byte in statement bytes.
-    let mut bad_stmt = prep.statement_bytes.clone();
-    let last_stmt = bad_stmt
-        .last_mut()
-        .ok_or_else(|| "statement bytes unexpectedly empty".to_string())?;
-    *last_stmt ^= 1;
-    if cached
-        .registry
-        .verify_tx(&cached.vk_id, &bad_stmt, &proof_raw_bytes)
-        .is_ok()
-    {
-        return Err("tampered statement was unexpectedly accepted".into());
-    }
+    let mut tampered_rejected = false;
+    if !skip_tamper_checks {
+        // Negative tamper check 1: flip 1 byte in statement bytes.
+        let mut bad_stmt = prep.statement_bytes.clone();
+        let last_stmt = bad_stmt
+            .last_mut()
+            .ok_or_else(|| "statement bytes unexpectedly empty".to_string())?;
+        *last_stmt ^= 1;
+        if cached
+            .registry
+            .verify_tx(&cached.vk_id, &bad_stmt, &proof_raw_bytes)
+            .is_ok()
+        {
+            return Err("tampered statement was unexpectedly accepted".into());
+        }
 
-    // Negative tamper check 2: flip 1 byte in proof bytes.
-    let mut bad_proof = proof_raw_bytes.clone();
-    let last_proof = bad_proof
-        .last_mut()
-        .ok_or_else(|| "proof bytes unexpectedly empty".to_string())?;
-    *last_proof ^= 1;
-    if cached
-        .registry
-        .verify_tx(&cached.vk_id, &prep.statement_bytes, &bad_proof)
-        .is_ok()
-    {
-        return Err("tampered proof was unexpectedly accepted".into());
+        // Negative tamper check 2: flip 1 byte in proof bytes.
+        let mut bad_proof = proof_raw_bytes.clone();
+        let last_proof = bad_proof
+            .last_mut()
+            .ok_or_else(|| "proof bytes unexpectedly empty".to_string())?;
+        *last_proof ^= 1;
+        if cached
+            .registry
+            .verify_tx(&cached.vk_id, &prep.statement_bytes, &bad_proof)
+            .is_ok()
+        {
+            return Err("tampered proof was unexpectedly accepted".into());
+        }
+        tampered_rejected = true;
     }
 
     let rows = &summary.table_rows;
@@ -196,7 +204,7 @@ fn prove_and_verify_inner<E: std::fmt::Debug>(
         zk,
         vk_id_hex: hex_encode(&cached.vk_id),
         verified: true,
-        tampered_rejected: true,
+        tampered_rejected,
         digest_hex: hex_encode(&verified_digest),
         nullifiers,
         note_hashes,
@@ -204,6 +212,12 @@ fn prove_and_verify_inner<E: std::fmt::Debug>(
         statement_bytes: prep.statement_bytes.clone(),
         proof_raw_bytes,
     })
+}
+
+/// Pre-initialize the cached `node_verifier::Registry` and `KERNEL_VK` for `zk`.
+pub fn warm_registry(zk: bool) -> Result<String, String> {
+    let cached = cached_registry(zk)?;
+    Ok(hex_encode(&cached.vk_id))
 }
 
 /// Prove and verify a prepared canonical 4-contract Ring-0 private transfer under `KERNEL_VK`.
@@ -218,7 +232,7 @@ pub fn prove_and_verify_prepared(
     log_inv_rate: usize,
     zk: bool,
 ) -> Result<ProofMetrics, String> {
-    prove_and_verify_inner(prep, log_inv_rate, zk, |rate| {
+    prove_and_verify_inner(prep, log_inv_rate, zk, false, |_| {}, |rate| {
         if zk {
             ring_kernel::prove_private_transfer(prep, rate)
         } else {
@@ -235,7 +249,20 @@ pub fn prove_and_verify_with_program(
     log_inv_rate: usize,
     zk: bool,
 ) -> Result<ProofMetrics, String> {
-    prove_and_verify_inner(prep, log_inv_rate, zk, |rate| {
+    prove_and_verify_with_program_progress(prog, prep, log_inv_rate, zk, false, |_| {})
+}
+
+/// Like [`prove_and_verify_with_program`], with an optional stage callback (`"prove"`, `"verify"`)
+/// and control over running the two extra tamper-rejection re-verifications.
+pub fn prove_and_verify_with_program_progress<F: FnMut(&str)>(
+    prog: &Program,
+    prep: &ring_kernel::PreparedTransfer,
+    log_inv_rate: usize,
+    zk: bool,
+    skip_tamper_checks: bool,
+    on_stage: F,
+) -> Result<ProofMetrics, String> {
+    prove_and_verify_inner(prep, log_inv_rate, zk, skip_tamper_checks, on_stage, |rate| {
         if zk {
             ring_kernel::prove_with_program(prog, prep, rate)
         } else {

@@ -1,5 +1,15 @@
 export type ScenarioId = 'token' | 'eth_sig' | 'zkpassport';
 
+export type PqStageId = 'prepare' | 'prove' | 'verify';
+export type V6StageId = 'simulate' | 'fold' | 'finalize' | 'verify';
+export type StageId = PqStageId | V6StageId;
+
+export interface WorkerWarmupRequest {
+  type: 'warmup';
+  threads?: number;
+  baseUrl?: string;
+}
+
 export type WorkerPhase =
   | 'idle'
   | 'loading_crs'
@@ -54,7 +64,7 @@ export interface V6TamperRequest {
   baseUrl?: string;
 }
 
-export type V6WorkerRequest = V6ProveRequest | V6TamperRequest;
+export type V6WorkerRequest = V6ProveRequest | V6TamperRequest | WorkerWarmupRequest;
 
 export interface V6ProveResult {
   scenario: ScenarioId;
@@ -93,7 +103,16 @@ export interface V6TamperResult {
 }
 
 export type V6WorkerMessage =
-  | { type: 'status'; requestId: number; scenario: ScenarioId; phase: WorkerPhase; message: string }
+  | { type: 'warmup_status'; ready: boolean; message: string }
+  | {
+      type: 'status';
+      requestId: number;
+      scenario: ScenarioId;
+      phase: WorkerPhase;
+      message: string;
+      stageId?: V6StageId;
+      stageFraction?: number;
+    }
   | { type: 'prove_ok'; requestId: number; result: V6ProveResult }
   | { type: 'tamper_ok'; requestId: number; result: V6TamperResult }
   | { type: 'error'; requestId: number; scenario: ScenarioId; error: string };
@@ -116,7 +135,7 @@ export interface PqTamperRequest {
   baseUrl?: string;
 }
 
-export type PqWorkerRequest = PqProveRequest | PqTamperRequest;
+export type PqWorkerRequest = PqProveRequest | PqTamperRequest | WorkerWarmupRequest;
 
 export interface PqProveResult {
   scenario: ScenarioId;
@@ -154,7 +173,16 @@ export interface PqTamperResult {
 }
 
 export type PqWorkerMessage =
-  | { type: 'status'; requestId: number; scenario: ScenarioId; phase: WorkerPhase; message: string }
+  | { type: 'warmup_status'; ready: boolean; message: string }
+  | {
+      type: 'status';
+      requestId: number;
+      scenario: ScenarioId;
+      phase: WorkerPhase;
+      message: string;
+      stageId?: PqStageId;
+      stageFraction?: number;
+    }
   | { type: 'prove_ok'; requestId: number; result: PqProveResult }
   | { type: 'tamper_ok'; requestId: number; result: PqTamperResult }
   | { type: 'error'; requestId: number; scenario: ScenarioId; error: string };

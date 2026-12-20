@@ -38,25 +38,18 @@ import type {
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
 
-const CRS_G1_PARTS = [
-  'crs/bn254_g1.part0',
-  'crs/bn254_g1.part1',
-  'crs/bn254_g1.part2',
-  'crs/bn254_g1.part3',
-] as const;
-const CRS_G1_PART_BYTES = 16 * 1024 * 1024;
-const CRS_G1_TOTAL_BYTES = 67108864;
+// Minimal verified CRS sizes across all 3 v6 scenarios (largest circuit:
+// private_kernel_init_4 = 99,512 gates < 2^17 = 131,072).
+const BN254_G1_POINTS = 131_072; // 2^17
+const BN254_G1_COMPRESSED_BYTES = BN254_G1_POINTS * 32; // 4 MiB
+const BN254_G1_UNCOMPRESSED_BYTES = BN254_G1_POINTS * 64; // 8 MiB
+const BN254_G2_BYTES = 128;
+const GRUMPKIN_POINTS = 32_768; // 2^15
+const GRUMPKIN_BYTES = GRUMPKIN_POINTS * 64; // 2 MiB
 
-const CRS_FILES = [
-  { idbKey: 'g1Data', label: 'crs/bn254_g1.part0..3', parts: CRS_G1_PARTS, minBytes: CRS_G1_TOTAL_BYTES },
-  { idbKey: 'g2Data', label: 'crs/bn254_g2.dat', relPath: 'crs/bn254_g2.dat', minBytes: 128 },
-  {
-    idbKey: 'grumpkinG1DataV2',
-    label: 'crs/grumpkin_g1_v2.flat.dat',
-    relPath: 'crs/grumpkin_g1_v2.flat.dat',
-    minBytes: 4194304,
-  },
-] as const;
+const IDB_KEY_G1 = 'aztecDemo_g1_131072';
+const IDB_KEY_G2 = 'aztecDemo_g2';
+const IDB_KEY_GRUMPKIN = 'aztecDemo_grumpkin_32768';
 
 let activeBaseUrl = new URL('../', self.location.href).href;
 
@@ -76,14 +69,121 @@ interface LoadedFixtures {
   };
 }
 
-let crsSeeded = false;
+interface WarmContext {
+  bb: Barretenberg;
+  threads: number;
+  fixtures: LoadedFixtures;
+  wallet: OfflineBrowserWallet;
+  alice: AztecAddress;
+  bobAddress: AztecAddress;
+  fpcAddress: AztecAddress;
+  tokenAddress: AztecAddress;
+  ethSigAddress: AztecAddress;
+  registryAddress: AztecAddress;
+  credsAddress: AztecAddress;
+  syncedOnce: boolean;
+}
+
+interface ChonkObserver {
+  onStart: (total: number) => void;
+  onCircuitStart: (idx: number, total: number, name: string) => void;
+  onCircuitDone: (doneCount: number, total: number, name: string) => void;
+  onFinalize: () => void;
+}
+
 let fixturesPromise: Promise<LoadedFixtures> | null = null;
 let bbPromise: Promise<{ bb: Barretenberg; threads: number }> | null = null;
-let warmPromise: Promise<void> | null = null;
+let protocolWarmPromise: Promise<void> | null = null;
+let warmContextPromise: Promise<WarmContext> | null = null;
+let warmReady = false;
+let chonkHooksInstalled = false;
+let activeChonkObserver: ChonkObserver | null = null;
 const lastTxBuffers = new Map<ScenarioId, Uint8Array>();
 
 function post(msg: V6WorkerMessage): void {
   ctx.postMessage(msg);
+}
+
+function describeCircuit(name: string, idx1Based: number, total: number): string {
+  const prefix = `Folding circuit ${idx1Based} of ${total}`;
+  if (name.includes('SchnorrInitializerlessAccount') || name.includes('entrypoint')) {
+    return `${prefix} — verifying your account signature`;
+  }
+  if (name.includes('SponsoredFPC') || name.includes('sponsor_unconditionally')) {
+    return `${prefix} — attaching sponsored fee payment`;
+  }
+  if (name.includes('Token') || name.includes('transfer')) {
+    return `${prefix} — proving private token transfer`;
+  }
+  if (name.includes('EthSigClaim') || name.includes('eth_sig')) {
+    return `${prefix} — proving Ethereum secp256k1 signature`;
+  }
+  if (name.includes('ZKPassportCredentials') || name.includes('claim_age')) {
+    return `${prefix} — checking passport age claim`;
+  }
+  if (name.includes('ZKPassportRegistry') || name.includes('assert_proof_valid')) {
+    return `${prefix} — recursively verifying passport proof`;
+  }
+  if (name.includes('private_kernel_init')) {
+    return `${prefix} — combining contract calls in the privacy kernel`;
+  }
+  if (name.includes('private_kernel_reset') || name.includes('reset_tail')) {
+    return `${prefix} — sealing private notes and nullifiers`;
+  }
+  if (name.includes('hiding_kernel') || name.includes('HidingKernel')) {
+    return `${prefix} — hiding transaction metadata`;
+  }
+  return `${prefix}…`;
+}
+
+function simulateMessageFor(scenario: ScenarioId): string {
+  if (scenario === 'token') {
+    return 'Simulating the private token transfer and checking note balances locally';
+  }
+  if (scenario === 'eth_sig') {
+    return 'Simulating the Ethereum signature check in the private execution environment';
+  }
+  return 'Simulating the zkPassport age check and loading the passport proof capsule';
+}
+
+function installChonkHooks(bb: Barretenberg): void {
+  if (chonkHooksInstalled) return;
+  chonkHooksInstalled = true;
+
+  let circuitIdx = 0;
+  let totalCircuits = 0;
+  let currentCircuitName = '';
+
+  const origStart = bb.chonkStart.bind(bb);
+  const origLoad = bb.chonkLoad.bind(bb);
+  const origAccumulate = bb.chonkAccumulate.bind(bb);
+  const origProve = bb.chonkProve.bind(bb);
+
+  bb.chonkStart = async (cmd) => {
+    circuitIdx = 0;
+    totalCircuits = cmd.kinds.length;
+    currentCircuitName = '';
+    activeChonkObserver?.onStart(totalCircuits);
+    return origStart(cmd);
+  };
+
+  bb.chonkLoad = async (cmd) => {
+    currentCircuitName = cmd.circuit?.name ?? `circuit_${circuitIdx}`;
+    activeChonkObserver?.onCircuitStart(circuitIdx, totalCircuits, currentCircuitName);
+    return origLoad(cmd);
+  };
+
+  bb.chonkAccumulate = async (cmd) => {
+    const res = await origAccumulate(cmd);
+    circuitIdx += 1;
+    activeChonkObserver?.onCircuitDone(circuitIdx, totalCircuits, currentCircuitName);
+    return res;
+  };
+
+  bb.chonkProve = async (cmd) => {
+    activeChonkObserver?.onFinalize();
+    return origProve(cmd);
+  };
 }
 
 async function getBbWasmMemoryBytes(bb: Barretenberg): Promise<number | null> {
@@ -121,10 +221,13 @@ class OfflineBrowserWallet extends EmbeddedWallet {
     executionPayload: ExecutionPayload,
     opts: Omit<SendOptions<undefined>, 'wait'> & {
       fee?: SendOptions<undefined>['fee'] & { paymentMethod?: FeePaymentMethod };
+      skipSync?: boolean;
     },
   ): Promise<{ tx: Tx; proveTxMs: number; chonkProveMs: number | null; totalWallMs: number }> {
     const tStart = performance.now();
-    await this.pxe.sync();
+    if (!opts.skipSync) {
+      await this.pxe.sync();
+    }
     const feeExecutionPayload = await opts.fee?.paymentMethod?.getExecutionPayload();
     const mergedPayload = feeExecutionPayload
       ? mergeExecutionPayloads([feeExecutionPayload, executionPayload])
@@ -225,73 +328,51 @@ function assembleProofCapsule(zkp: SnapshotDemoMetadata['zkpassport']): Fr[] {
   );
 }
 
-async function ensureCrsPreseeded(requestId: number, scenario: ScenarioId): Promise<void> {
-  if (crsSeeded) return;
-
-  post({
-    type: 'status',
-    requestId,
-    scenario,
-    phase: 'loading_crs',
-    message: 'Loading proving parameters…',
-  });
-
-  for (const item of CRS_FILES) {
-    const existing = await idbGet<Uint8Array>(item.idbKey);
-    if (existing && existing instanceof Uint8Array && existing.length >= item.minBytes) {
-      continue;
-    }
-    post({
-      type: 'status',
-      requestId,
-      scenario,
-      phase: 'loading_crs',
-      message: 'Loading proving parameters…',
-    });
-    let bytes: Uint8Array;
-    if ('parts' in item) {
-      const partBuffers = await Promise.all(
-        item.parts.map(async (partRel) => {
-          const url = resolveAsset(partRel);
-          const res = await fetch(url);
-          if (!res.ok) {
-            throw new Error(`Failed to fetch local CRS part ${partRel}: HTTP ${res.status}`);
-          }
-          const buf = new Uint8Array(await res.arrayBuffer());
-          if (buf.length !== CRS_G1_PART_BYTES) {
-            throw new Error(
-              `Local CRS part ${partRel} has unexpected size: expected ${CRS_G1_PART_BYTES} bytes, got ${buf.length}`,
-            );
-          }
-          return buf;
-        }),
-      );
-      bytes = new Uint8Array(item.minBytes);
-      let offset = 0;
-      for (const part of partBuffers) {
-        bytes.set(part, offset);
-        offset += part.length;
-      }
-    } else {
-      const url = resolveAsset(item.relPath);
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Failed to fetch local CRS ${item.relPath}: HTTP ${res.status}`);
-      }
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-    if (bytes.length < item.minBytes) {
-      throw new Error(
-        `Local CRS ${item.label} is truncated: expected >= ${item.minBytes} bytes, got ${bytes.length}`,
-      );
-    }
-    await idbSet(item.idbKey, bytes);
+async function fetchBinary(relPath: string, expectedBytes?: number): Promise<Uint8Array> {
+  const res = await fetch(resolveAsset(relPath));
+  if (!res.ok) {
+    throw new Error(`Failed to fetch ${relPath}: HTTP ${res.status}`);
   }
-
-  crsSeeded = true;
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (expectedBytes !== undefined && buf.length !== expectedBytes) {
+    throw new Error(`${relPath} size mismatch: expected ${expectedBytes} bytes, got ${buf.length}`);
+  }
+  return buf;
 }
 
-async function ensureBarretenberg(requestId: number, scenario: ScenarioId, requestedThreads?: number) {
+async function loadCrsBuffers(): Promise<{
+  g1: Uint8Array;
+  g1IsCompressed: boolean;
+  g2: Uint8Array;
+  grumpkin: Uint8Array;
+  grumpkinFromCache: boolean;
+}> {
+  const [cachedG1, cachedG2, cachedGrumpkin] = await Promise.all([
+    idbGet<Uint8Array>(IDB_KEY_G1).catch(() => undefined),
+    idbGet<Uint8Array>(IDB_KEY_G2).catch(() => undefined),
+    idbGet<Uint8Array>(IDB_KEY_GRUMPKIN).catch(() => undefined),
+  ]);
+
+  const g1Hit = cachedG1 instanceof Uint8Array && cachedG1.length === BN254_G1_UNCOMPRESSED_BYTES;
+  const g2Hit = cachedG2 instanceof Uint8Array && cachedG2.length === BN254_G2_BYTES;
+  const grumpkinHit = cachedGrumpkin instanceof Uint8Array && cachedGrumpkin.length === GRUMPKIN_BYTES;
+
+  const [g1, g2, grumpkin] = await Promise.all([
+    g1Hit ? Promise.resolve(cachedG1) : fetchBinary('crs/bn254_g1_compressed.dat', BN254_G1_COMPRESSED_BYTES),
+    g2Hit ? Promise.resolve(cachedG2) : fetchBinary('crs/bn254_g2.dat', BN254_G2_BYTES),
+    grumpkinHit ? Promise.resolve(cachedGrumpkin) : fetchBinary('crs/grumpkin_g1_v2.flat.dat', GRUMPKIN_BYTES),
+  ]);
+
+  return {
+    g1,
+    g1IsCompressed: !g1Hit,
+    g2,
+    grumpkin,
+    grumpkinFromCache: grumpkinHit,
+  };
+}
+
+async function ensureBarretenberg(requestedThreads?: number): Promise<{ bb: Barretenberg; threads: number }> {
   if (!bbPromise) {
     bbPromise = (async () => {
       const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
@@ -299,14 +380,32 @@ async function ensureBarretenberg(requestId: number, scenario: ScenarioId, reque
       const canThread = isolated && typeof SharedArrayBuffer !== 'undefined';
       const threads = canThread ? Math.max(1, Math.min(requestedThreads ?? hw, 8)) : 1;
 
-      post({
-        type: 'status',
-        requestId,
-        scenario,
-        phase: 'init_wasm',
-        message: 'Initializing prover…',
+      // Start Barretenberg WASM init and CRS fetch/IDB lookup in parallel!
+      const [bb, crs] = await Promise.all([
+        Barretenberg.initSingleton({ threads, skipSrsInit: true }),
+        loadCrsBuffers(),
+      ]);
+
+      const srsRes = await bb.srsInitSrs({
+        pointsBuf: crs.g1,
+        numPoints: BN254_G1_POINTS,
+        g2Point: crs.g2,
       });
-      const bb = await Barretenberg.initSingleton({ threads });
+      await bb.srsInitGrumpkinSrs({
+        pointsBuf: crs.grumpkin,
+        numPoints: GRUMPKIN_POINTS,
+      });
+
+      // Cache decompressed BN254 G1 + G2 + Grumpkin in IndexedDB for instant repeat loads.
+      if (crs.g1IsCompressed && srsRes.pointsBuf.length === BN254_G1_UNCOMPRESSED_BYTES) {
+        void idbSet(IDB_KEY_G1, new Uint8Array(srsRes.pointsBuf)).catch(() => {});
+        void idbSet(IDB_KEY_G2, crs.g2).catch(() => {});
+      }
+      if (!crs.grumpkinFromCache) {
+        void idbSet(IDB_KEY_GRUMPKIN, crs.grumpkin).catch(() => {});
+      }
+
+      installChonkHooks(bb);
       return { bb, threads };
     })().catch((err) => {
       bbPromise = null;
@@ -326,16 +425,9 @@ async function fetchArtifact(relFile: string): Promise<ContractArtifact> {
   return loadContractArtifact(raw);
 }
 
-async function ensureFixtures(requestId: number, scenario: ScenarioId): Promise<LoadedFixtures> {
+async function ensureFixtures(): Promise<LoadedFixtures> {
   if (!fixturesPromise) {
     fixturesPromise = (async () => {
-      post({
-        type: 'status',
-        requestId,
-        scenario,
-        phase: 'loading_fixtures',
-        message: 'Loading proving parameters…',
-      });
       const snapRes = await fetch(resolveAsset('fixtures/v6-snapshot.json'));
       if (!snapRes.ok) {
         throw new Error(`Failed to fetch fixtures/v6-snapshot.json: HTTP ${snapRes.status}`);
@@ -361,6 +453,138 @@ async function ensureFixtures(requestId: number, scenario: ScenarioId): Promise<
     });
   }
   return fixturesPromise;
+}
+
+async function ensureProtocolArtifactsWarmed(): Promise<void> {
+  if (!protocolWarmPromise) {
+    protocolWarmPromise = (async () => {
+      const provider = new LazyArtifactProvider();
+      await Promise.allSettled([
+        provider.getCircuitVkByName('HidingKernelToRollup'),
+        provider.getCircuitVkByName('HidingKernelToPublic'),
+        provider.getClientCircuitArtifactByName('HidingKernelToRollup'),
+        provider.getClientCircuitArtifactByName('HidingKernelToPublic'),
+        provider.getClientCircuitArtifactByName('PrivateKernelInitArtifact'),
+        provider.getClientCircuitArtifactByName('PrivateKernelInnerArtifact'),
+      ]);
+    })();
+  }
+  return protocolWarmPromise;
+}
+
+async function ensureWarmWallet(requestedThreads?: number): Promise<WarmContext> {
+  if (!warmContextPromise) {
+    warmContextPromise = (async () => {
+      const [{ bb, threads }, fixtures] = await Promise.all([
+        ensureBarretenberg(requestedThreads),
+        ensureFixtures(),
+        ensureProtocolArtifactsWarmed(),
+      ]);
+
+      const { snapshot, demo, artifacts } = fixtures;
+      const offlineNode = new OfflineAztecNode(snapshot);
+
+      const deployerToAliceTagSecret = deserializePoint(demo.taggingSecrets.deployerToAlice.point);
+      const aliceToBobTagSecret = deserializePoint(demo.taggingSecrets.aliceToBob.point);
+      const bobAddress = AztecAddress.fromStringUnsafe(demo.accounts.bob.address);
+
+      // Strict aztec-v6 §8.10 non-recipient-revealing tagging hooks.
+      const aliceHooks: ExecutionHooks = {
+        resolveTaggingSecretStrategy: async (req): Promise<TaggingSecretStrategy> => {
+          if (req.deliveryMode === OnchainDeliveryMode.UNCONSTRAINED && req.recipient.equals(req.sender)) {
+            return { type: 'address-derived' };
+          }
+          if (req.deliveryMode === OnchainDeliveryMode.UNCONSTRAINED && req.recipient.equals(bobAddress)) {
+            return { type: 'arbitrary-secret', secret: aliceToBobTagSecret };
+          }
+          throw new Error(
+            `Blocked forbidden tagging strategy: mode=${req.deliveryMode} sender=${req.sender} recipient=${req.recipient}`,
+          );
+        },
+      };
+
+      const wallet = (await OfflineBrowserWallet.create(offlineNode, {
+        ephemeral: true,
+        logger: createLogger('web:v6-worker'),
+        pxe: { proverEnabled: true, hooks: aliceHooks },
+      })) as OfflineBrowserWallet;
+
+      const aliceSecret = Fr.fromString(demo.accounts.alice.secret);
+      const aliceSalt = Fr.fromString(demo.accounts.alice.salt);
+      const aliceSigningKey = Fq.fromString(demo.accounts.alice.signingKey);
+      const aliceMgr = await wallet.createSchnorrInitializerlessAccount(
+        aliceSecret,
+        aliceSalt,
+        aliceSigningKey,
+        'alice',
+      );
+      const alice = aliceMgr.address;
+
+      const fpcInstance = ContractInstanceWithAddressSchema.parse(demo.contracts.sponsoredFpc);
+      const tokenInstance = ContractInstanceWithAddressSchema.parse(demo.contracts.token);
+      const ethSigInstance = ContractInstanceWithAddressSchema.parse(demo.contracts.ethSigClaim);
+      const registryInstance = ContractInstanceWithAddressSchema.parse(demo.contracts.zkpassportRegistry);
+      const credsInstance = ContractInstanceWithAddressSchema.parse(demo.contracts.zkpassportCredentials);
+
+      await wallet.registerContract(fpcInstance, artifacts.fpc);
+      await wallet.registerContract(tokenInstance, artifacts.token);
+      await wallet.registerContract(ethSigInstance, artifacts.ethSig);
+      await wallet.registerContract(registryInstance, artifacts.registry);
+      await wallet.registerContract(credsInstance, artifacts.creds);
+
+      await wallet.getPxe().registerTaggingSecretSource({
+        kind: 'arbitrary-secret',
+        recipient: alice,
+        secret: deployerToAliceTagSecret,
+      });
+
+      // Sync once against the immutable offline snapshot anchor block.
+      await wallet.getPxe().sync();
+
+      warmReady = true;
+      return {
+        bb,
+        threads,
+        fixtures,
+        wallet,
+        alice,
+        bobAddress,
+        fpcAddress: fpcInstance.address,
+        tokenAddress: tokenInstance.address,
+        ethSigAddress: ethSigInstance.address,
+        registryAddress: registryInstance.address,
+        credsAddress: credsInstance.address,
+        syncedOnce: true,
+      };
+    })().catch((err) => {
+      warmContextPromise = null;
+      warmReady = false;
+      throw err;
+    });
+  }
+  return warmContextPromise;
+}
+
+async function handleWarmup(requestedThreads?: number): Promise<void> {
+  if (warmReady) {
+    post({ type: 'warmup_status', ready: true, message: 'Ready' });
+    return;
+  }
+  post({
+    type: 'warmup_status',
+    ready: false,
+    message: 'Preloading Barretenberg & reference string (6 MiB)…',
+  });
+  try {
+    await ensureWarmWallet(requestedThreads);
+    post({ type: 'warmup_status', ready: true, message: 'Ready' });
+  } catch (err) {
+    post({
+      type: 'warmup_status',
+      ready: false,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 async function verifyTxChonkProof(
@@ -394,97 +618,35 @@ async function verifyTxChonkProof(
   }
 }
 
-async function ensureProtocolArtifactsWarmed(): Promise<void> {
-  if (!warmPromise) {
-    warmPromise = (async () => {
-      const provider = new LazyArtifactProvider();
-      await Promise.allSettled([
-        provider.getCircuitVkByName('HidingKernelToRollup'),
-        provider.getCircuitVkByName('HidingKernelToPublic'),
-        provider.getClientCircuitArtifactByName('HidingKernelToRollup'),
-        provider.getClientCircuitArtifactByName('HidingKernelToPublic'),
-        provider.getClientCircuitArtifactByName('PrivateKernelInitArtifact'),
-        provider.getClientCircuitArtifactByName('PrivateKernelInnerArtifact'),
-      ]);
-    })();
-  }
-  return warmPromise;
-}
-
 async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Promise<void> {
   const { requestId, scenario } = msg;
-  let wallet: OfflineBrowserWallet | undefined;
   try {
-    await ensureCrsPreseeded(requestId, scenario);
-    const [{ bb, threads }, fixtures] = await Promise.all([
-      ensureBarretenberg(requestId, scenario, msg.threads),
-      ensureFixtures(requestId, scenario),
-      ensureProtocolArtifactsWarmed(),
-    ]);
+    if (!warmReady) {
+      post({
+        type: 'status',
+        requestId,
+        scenario,
+        phase: 'loading_crs',
+        stageId: 'simulate',
+        stageFraction: 0.12,
+        message: 'Finishing background download of reference string (6 MiB) and Barretenberg…',
+      });
+    }
 
-    const { snapshot, demo, artifacts } = fixtures;
-    const offlineNode = new OfflineAztecNode(snapshot);
+    const warm = await ensureWarmWallet(msg.threads);
+    post({ type: 'warmup_status', ready: true, message: 'Ready' });
 
-    const deployerToAliceTagSecret = deserializePoint(demo.taggingSecrets.deployerToAlice.point);
-    const aliceToBobTagSecret = deserializePoint(demo.taggingSecrets.aliceToBob.point);
-    const bobAddress = AztecAddress.fromStringUnsafe(demo.accounts.bob.address);
-
-    // Strict aztec-v6 §8.10 non-recipient-revealing tagging hooks.
-    const aliceHooks: ExecutionHooks = {
-      resolveTaggingSecretStrategy: async (req): Promise<TaggingSecretStrategy> => {
-        if (req.deliveryMode === OnchainDeliveryMode.UNCONSTRAINED && req.recipient.equals(req.sender)) {
-          return { type: 'address-derived' };
-        }
-        if (req.deliveryMode === OnchainDeliveryMode.UNCONSTRAINED && req.recipient.equals(bobAddress)) {
-          return { type: 'arbitrary-secret', secret: aliceToBobTagSecret };
-        }
-        throw new Error(
-          `Blocked forbidden tagging strategy: mode=${req.deliveryMode} sender=${req.sender} recipient=${req.recipient}`,
-        );
-      },
-    };
+    const { bb, threads, fixtures, wallet, alice, bobAddress } = warm;
+    const { demo, artifacts } = fixtures;
 
     post({
       type: 'status',
       requestId,
       scenario,
       phase: 'init_pxe',
-      message: 'Preparing transaction…',
-    });
-
-    wallet = (await OfflineBrowserWallet.create(offlineNode, {
-      ephemeral: true,
-      logger: createLogger('web:v6-worker'),
-      pxe: { proverEnabled: true, hooks: aliceHooks },
-    })) as OfflineBrowserWallet;
-
-    const aliceSecret = Fr.fromString(demo.accounts.alice.secret);
-    const aliceSalt = Fr.fromString(demo.accounts.alice.salt);
-    const aliceSigningKey = Fq.fromString(demo.accounts.alice.signingKey);
-    const aliceMgr = await wallet.createSchnorrInitializerlessAccount(
-      aliceSecret,
-      aliceSalt,
-      aliceSigningKey,
-      'alice',
-    );
-    const alice = aliceMgr.address;
-
-    const fpcInstance = ContractInstanceWithAddressSchema.parse(demo.contracts.sponsoredFpc);
-    const tokenInstance = ContractInstanceWithAddressSchema.parse(demo.contracts.token);
-    const ethSigInstance = ContractInstanceWithAddressSchema.parse(demo.contracts.ethSigClaim);
-    const registryInstance = ContractInstanceWithAddressSchema.parse(demo.contracts.zkpassportRegistry);
-    const credsInstance = ContractInstanceWithAddressSchema.parse(demo.contracts.zkpassportCredentials);
-
-    await wallet.registerContract(fpcInstance, artifacts.fpc);
-    await wallet.registerContract(tokenInstance, artifacts.token);
-    await wallet.registerContract(ethSigInstance, artifacts.ethSig);
-    await wallet.registerContract(registryInstance, artifacts.registry);
-    await wallet.registerContract(credsInstance, artifacts.creds);
-
-    await wallet.getPxe().registerTaggingSecretSource({
-      kind: 'arbitrary-secret',
-      recipient: alice,
-      secret: deployerToAliceTagSecret,
+      stageId: 'simulate',
+      stageFraction: 0.45,
+      message: simulateMessageFor(scenario),
     });
 
     const details: Record<string, string | number | boolean> = {};
@@ -495,7 +657,7 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       if (amount <= 0n || amount > 1000n) {
         throw new Error(`Transfer amount must be between 1 and 1000 (got ${amount})`);
       }
-      const tokenAlice = await Contract.at(tokenInstance.address, artifacts.token, wallet);
+      const tokenAlice = await Contract.at(warm.tokenAddress, artifacts.token, wallet);
       payload = await tokenAlice.methods.transfer(bobAddress, amount).request();
       details.amount = amount.toString();
       details.initialBalance = demo.aliceInitialTokenState.balance;
@@ -503,7 +665,7 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       details.recipientRevealingHandshakes = 0;
     } else if (scenario === 'eth_sig') {
       const ev = msg.ethSig;
-      const claimAlice = await Contract.at(ethSigInstance.address, artifacts.ethSig, wallet);
+      const claimAlice = await Contract.at(warm.ethSigAddress, artifacts.ethSig, wallet);
       const pubXHex = ev ? ev.pubXHex : demo.ethSig.pub_x_hex;
       const pubYHex = ev ? ev.pubYHex : demo.ethSig.pub_y_hex;
       const sigRsHex = ev ? ev.sigRsHex : demo.ethSig.sig_rs_hex;
@@ -528,16 +690,16 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       details.nonce = nonce.toString();
       if (ev?.eip191DigestHex) details.eip191Digest = ev.eip191DigestHex;
     } else {
-      const credsAlice = await Contract.at(credsInstance.address, artifacts.creds, wallet);
+      const credsAlice = await Contract.at(warm.credsAddress, artifacts.creds, wallet);
       const capsuleBlob = assembleProofCapsule(demo.zkpassport);
       const capsule = new Capsule(
-        credsInstance.address,
+        warm.credsAddress,
         new Fr(BigInt(demo.zkpassport.capsuleSlot)),
         capsuleBlob,
         alice,
       );
       payload = await credsAlice.methods
-        .claim_age_18(registryInstance.address, alice)
+        .claim_age_18(warm.registryAddress, alice)
         .with({ capsules: [capsule] })
         .request();
       details.circuit = demo.zkpassport.circuit;
@@ -546,26 +708,71 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       details.minAge = demo.zkpassport.ageMinAge ?? 18;
     }
 
-    post({
-      type: 'status',
-      requestId,
-      scenario,
-      phase: 'proving',
-      message: 'Generating proof…',
-    });
+    // Wire live Barretenberg ClientIVC folding updates to the UI progress bar.
+    activeChonkObserver = {
+      onStart: (total) => {
+        post({
+          type: 'status',
+          requestId,
+          scenario,
+          phase: 'proving',
+          stageId: 'fold',
+          stageFraction: total > 0 ? 0.04 : 0.1,
+          message: `Preparing to fold ${total} circuits into a single ClientIVC proof`,
+        });
+      },
+      onCircuitStart: (idx, total, name) => {
+        const denom = Math.max(1, total);
+        post({
+          type: 'status',
+          requestId,
+          scenario,
+          phase: 'proving',
+          stageId: 'fold',
+          stageFraction: Math.max(0.05, idx / denom),
+          message: describeCircuit(name, Math.min(idx + 1, total), total),
+        });
+      },
+      onCircuitDone: (doneCount, total, name) => {
+        const denom = Math.max(1, total);
+        post({
+          type: 'status',
+          requestId,
+          scenario,
+          phase: 'proving',
+          stageId: 'fold',
+          stageFraction: Math.min(1, doneCount / denom),
+          message: describeCircuit(name, Math.min(doneCount, total), total),
+        });
+      },
+      onFinalize: () => {
+        post({
+          type: 'status',
+          requestId,
+          scenario,
+          phase: 'proving',
+          stageId: 'finalize',
+          stageFraction: 0.2,
+          message: 'Combining all folded circuits into the final zero-knowledge proof',
+        });
+      },
+    };
 
-    const paymentMethod = new SponsoredFeePaymentMethod(fpcInstance.address);
+    const paymentMethod = new SponsoredFeePaymentMethod(warm.fpcAddress);
     const { tx, proveTxMs, chonkProveMs, totalWallMs } = await wallet.proveOnly(payload, {
       from: alice,
       fee: { paymentMethod },
+      skipSync: warm.syncedOnce,
     });
-    if (!tx.data.feePayer.equals(fpcInstance.address)) {
-      throw new Error(`Expected SponsoredFPC feePayer ${fpcInstance.address}, got ${tx.data.feePayer}`);
+    activeChonkObserver = null;
+
+    if (!tx.data.feePayer.equals(warm.fpcAddress)) {
+      throw new Error(`Expected SponsoredFPC feePayer ${warm.fpcAddress}, got ${tx.data.feePayer}`);
     }
     const peakWasmBytes = await getBbWasmMemoryBytes(bb);
     const profiled = demo.profiledGates?.[scenario];
 
-    // Save serialized tx buffer for later tamper re-verification.
+    // Save serialized tx buffer for optional tamper re-verification.
     lastTxBuffers.set(scenario, new Uint8Array(tx.toBuffer()));
 
     post({
@@ -573,7 +780,9 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       requestId,
       scenario,
       phase: 'verifying',
-      message: 'Verifying proof…',
+      stageId: 'verify',
+      stageFraction: 0.5,
+      message: 'Verifying the proof locally with Barretenberg',
     });
 
     const verifyRes = await verifyTxChonkProof(bb, tx);
@@ -622,7 +831,7 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       error: err instanceof Error ? err.message : String(err),
     });
   } finally {
-    await wallet?.stop().catch(() => {});
+    activeChonkObserver = null;
   }
 }
 
@@ -633,7 +842,7 @@ async function handleTamper(msg: Extract<V6WorkerRequest, { type: 'tamper' }>): 
     if (!savedBuf) {
       throw new Error(`No v6 proof cached for scenario "${scenario}". Run Prove v6 first.`);
     }
-    const { bb } = await ensureBarretenberg(requestId, scenario);
+    const { bb } = await ensureBarretenberg();
 
     post({
       type: 'status',
@@ -690,7 +899,9 @@ ctx.onmessage = (ev: MessageEvent<V6WorkerRequest>) => {
   if (msg.baseUrl) {
     activeBaseUrl = msg.baseUrl;
   }
-  if (msg.type === 'prove') {
+  if (msg.type === 'warmup') {
+    void handleWarmup(msg.threads);
+  } else if (msg.type === 'prove') {
     void handleProve(msg);
   } else if (msg.type === 'tamper') {
     void handleTamper(msg);

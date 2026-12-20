@@ -152,6 +152,8 @@ async function main() {
   const failedHttp = [];
   const consoleErrors = [];
   const pageErrors = [];
+  const crsFetches = [];
+  let totalCrsBytes = 0;
 
   const server = await startStaticServer();
   let browser = null;
@@ -173,10 +175,16 @@ async function main() {
       await route.continue();
     });
     page.on('response', (res) => {
+      const u = res.url();
+      if (u.includes('/crs/')) {
+        const len = Number(res.headers()['content-length'] ?? 0);
+        crsFetches.push({ url: u, bytes: len, status: res.status() });
+        totalCrsBytes += len;
+      }
       if (res.status() >= 400) {
-        const entry = `${res.status()} ${res.url()}`;
+        const entry = `${res.status()} ${u}`;
         failedHttp.push(entry);
-        console.error(`[HTTP ${res.status()}] ${res.url()}`);
+        console.error(`[HTTP ${res.status()}] ${u}`);
       }
     });
     page.on('console', (msg) => {
@@ -197,14 +205,28 @@ async function main() {
     const isolated = await page.evaluate(() => Boolean(window.crossOriginIsolated));
     console.log(`crossOriginIsolated (via coi-serviceworker.js) = ${isolated}`);
 
+    const pqBox = await page.locator('[data-testid="card-pq"]').boundingBox();
+    const v6Box = await page.locator('[data-testid="card-v6"]').boundingBox();
+    if (!pqBox || !v6Box || !(pqBox.x < v6Box.x)) {
+      throw new Error(`Expected PQ card left of v6 card, got pq=${JSON.stringify(pqBox)} v6=${JSON.stringify(v6Box)}`);
+    }
+
     await page.click('[data-testid="tab-token"]');
+    await page.click('[data-testid="btn-prove-pq"]');
+    const pqWall = await waitForProveDone(page, 'pq', 'gh-pages-sim token/pq');
+    const pqProveText = await page.textContent('[data-testid="pq-prove-ms"]');
+
     await page.click('[data-testid="btn-prove-v6"]');
     const v6Wall = await waitForProveDone(page, 'v6', 'gh-pages-sim token/v6');
     const v6ProveText = await page.textContent('[data-testid="v6-prove-ms"]');
 
-    await page.click('[data-testid="btn-prove-pq"]');
-    const pqWall = await waitForProveDone(page, 'pq', 'gh-pages-sim token/pq');
-    const pqProveText = await page.textContent('[data-testid="pq-prove-ms"]');
+    const legacyPartFetches = crsFetches.filter((f) => f.url.includes('bn254_g1.part'));
+    if (legacyPartFetches.length > 0) {
+      throw new Error(`Unexpected legacy bn254_g1.part* fetches: ${JSON.stringify(legacyPartFetches)}`);
+    }
+    if (totalCrsBytes > 6.5 * 1024 * 1024) {
+      throw new Error(`Total CRS downloaded too large: ${totalCrsBytes} bytes`);
+    }
 
     const report = {
       verdict:
@@ -224,6 +246,8 @@ async function main() {
       failedHttp,
       consoleErrors,
       pageErrors,
+      crsFetches,
+      totalCrsBytes,
     };
     console.log('\n=== GH_PAGES_SIM_REPORT_JSON ===');
     console.log(JSON.stringify(report, null, 2));

@@ -384,72 +384,142 @@ pub fn default_vectors_json() -> String {
     DEFAULT_VECTORS_JSON.to_string()
 }
 
+fn notify_stage(cb: &Option<js_sys::Function>, stage: &str) {
+    if let Some(f) = cb {
+        let _ = f.call1(&JsValue::NULL, &JsValue::from_str(stage));
+    }
+}
+
+/// Pre-compile all three Ring-1 contract programs and initialize the fixed Ring-0 `KERNEL_VK`
+/// registry so the first user click skips one-time compilation overhead.
+#[wasm_bindgen(js_name = warmupProver)]
+pub fn warmup_prover() -> Result<String, JsError> {
+    hook();
+    let _ = pq_demo_core::token::token_program();
+    let _ = pq_demo_core::eth_sig::eth_sig_unit();
+    let _ = pq_demo_core::zkpassport::zkpassport_program();
+    pq_demo_core::harness::warm_registry(true).map_err(jerr)
+}
+
 /// Prove & verify Scenario 1 (PQ Private Token Transfer) under the fixed Ring-0 `KERNEL_VK`.
 #[wasm_bindgen(js_name = proveTokenTransfer)]
-pub fn prove_token_transfer(params_json: &str, zk: bool) -> Result<JsValue, JsError> {
+pub fn prove_token_transfer(
+    params_json: &str,
+    zk: bool,
+    on_stage: Option<js_sys::Function>,
+) -> Result<JsValue, JsError> {
     hook();
     let params = parse_token_params(params_json)?;
-    let res = pq_demo_core::token::prove_token_transfer(&params, 1, zk).map_err(jerr)?;
-    let non_zk_rejected = enforce_zk_policy_rejection(&res.metrics, zk)?;
+    notify_stage(&on_stage, "prepare");
+    let tx = pq_demo_core::token::prepare_token_transfer_with_fault(
+        &params,
+        pq_demo_core::token::TokenFault::None,
+    )
+    .map_err(jerr)?;
+    let metrics = pq_demo_core::harness::prove_and_verify_with_program_progress(
+        &tx.program,
+        &tx.prepared,
+        1,
+        zk,
+        true,
+        |s| notify_stage(&on_stage, s),
+    )
+    .map_err(jerr)?;
+    if metrics.mulmod_rows != 0 {
+        return Err(jerr(format!(
+            "expected OP_MULMOD == 0 for PQ token transfer, got {}",
+            metrics.mulmod_rows
+        )));
+    }
+    let non_zk_rejected = enforce_zk_policy_rejection(&metrics, zk)?;
     let summary = json!({
         "scenario": "token_transfer",
-        "initialBalance": res.initial_balance,
-        "amount": res.amount,
-        "change": res.change,
+        "initialBalance": tx.initial_balance,
+        "amount": tx.amount,
+        "change": tx.change,
         "recipientSeed": params.recipient_seed,
-        "recipientNoteHash": res.recipient_note_hash,
-        "changeNoteHash": res.change_note_hash,
-        "spendNullifier": res.spend_nullifier,
-        "senderPkHex": res.sender_pk_hex,
-        "digestHex": res.metrics.digest_hex,
+        "recipientNoteHash": tx.recipient_note_hash,
+        "changeNoteHash": tx.change_note_hash,
+        "spendNullifier": tx.spend_nullifier,
+        "senderPkHex": tx.sender_pk_hex,
+        "digestHex": metrics.digest_hex,
     });
-    build_prove_result(&res.metrics, summary, non_zk_rejected)
+    build_prove_result(&metrics, summary, non_zk_rejected)
 }
 
 /// Prove & verify Scenario 2 (Ethereum EIP-191 + secp256k1 Signature Claim) under the fixed Ring-0 `KERNEL_VK`.
 #[wasm_bindgen(js_name = proveEthSigClaim)]
-pub fn prove_eth_sig_claim(params_json: &str, zk: bool) -> Result<JsValue, JsError> {
+pub fn prove_eth_sig_claim(
+    params_json: &str,
+    zk: bool,
+    on_stage: Option<js_sys::Function>,
+) -> Result<JsValue, JsError> {
     hook();
     let params = parse_eth_sig_params(params_json)?;
-    let res = pq_demo_core::eth_sig::prove_eth_sig_claim(&params, 1, zk).map_err(jerr)?;
-    let non_zk_rejected = enforce_zk_policy_rejection(&res.metrics, zk)?;
+    notify_stage(&on_stage, "prepare");
+    let (prog, prep, meta) = pq_demo_core::eth_sig::build_eth_sig_claim_tx(&params).map_err(jerr)?;
+    let metrics = pq_demo_core::harness::prove_and_verify_with_program_progress(
+        &prog,
+        &prep,
+        1,
+        zk,
+        true,
+        |s| notify_stage(&on_stage, s),
+    )
+    .map_err(jerr)?;
+    let non_zk_rejected = enforce_zk_policy_rejection(&metrics, zk)?;
     let summary = json!({
         "scenario": "eth_sig_claim",
-        "ethAddress": res.eth_address_hex,
-        "eip191DigestHex": res.eip191_digest_hex,
-        "nullifierHex": res.nullifier_hex,
-        "noteHashHex": res.note_hash_hex,
+        "ethAddress": meta.eth_address_hex,
+        "eip191DigestHex": meta.eip191_digest_hex,
+        "nullifierHex": meta.nullifier_hex,
+        "noteHashHex": meta.note_hash_hex,
         "nonce": params.nonce,
         "messageLen": params.message.len(),
-        "digestHex": res.metrics.digest_hex,
+        "digestHex": metrics.digest_hex,
     });
-    build_prove_result(&res.metrics, summary, non_zk_rejected)
+    build_prove_result(&metrics, summary, non_zk_rejected)
 }
 
 /// Prove & verify Scenario 3 (ICAO-9303 ZKPassport RSA-2048 Claim) under the fixed Ring-0 `KERNEL_VK`.
 #[wasm_bindgen(js_name = proveZkPassportClaim)]
-pub fn prove_zkpassport_claim(params_json: &str, zk: bool) -> Result<JsValue, JsError> {
+pub fn prove_zkpassport_claim(
+    params_json: &str,
+    zk: bool,
+    on_stage: Option<js_sys::Function>,
+) -> Result<JsValue, JsError> {
     hook();
     let params = parse_zkpassport_params(params_json)?;
-    let res = pq_demo_core::zkpassport::prove_zkpassport_claim(&params, 1, zk).map_err(jerr)?;
-    let non_zk_rejected = enforce_zk_policy_rejection(&res.metrics, zk)?;
+    notify_stage(&on_stage, "prepare");
+    let prep = pq_demo_core::zkpassport::build_zkpassport_witness(&params).map_err(jerr)?;
+    let digest_hex = pq_demo_core::harness::hex_encode(&prep.digest);
+    let metrics = pq_demo_core::harness::prove_and_verify_with_program_progress(
+        pq_demo_core::zkpassport::zkpassport_program(),
+        &prep,
+        1,
+        zk,
+        true,
+        |s| notify_stage(&on_stage, s),
+    )
+    .map_err(jerr)?;
+    let non_zk_rejected = enforce_zk_policy_rejection(&metrics, zk)?;
     let summary = json!({
         "scenario": "zkpassport_claim",
-        "digestHex": res.digest_hex,
-        "cscaRoot": res.csca_merkle_root_hex,
-        "cscaLeafIndex": res.csca_leaf_index,
-        "referenceDateYyyymmdd": res.reference_date_yyyymmdd,
-        "anchorTimestamp": res.anchor_timestamp,
-        "minAge": res.min_age,
-        "serviceDomain": res.service_domain,
-        "serviceScope": res.service_scope,
-        "policyIdHex": res.policy_id_hex,
-        "txNonce": res.tx_nonce,
-        "dg1HashHex": res.dg1_hash_hex,
-        "econtentHashHex": res.econtent_hash_hex,
-        "signedAttrsHashHex": res.signed_attrs_hash_hex,
+        "digestHex": digest_hex,
+        "cscaRoot": pq_demo_core::harness::hex_encode(&params.csca_merkle_root),
+        "cscaLeafIndex": params.csca_leaf_index,
+        "referenceDateYyyymmdd": params.reference_date_yyyymmdd,
+        "anchorTimestamp": params.anchor_timestamp,
+        "minAge": params.min_age,
+        "serviceDomain": params.service_domain,
+        "serviceScope": params.service_scope,
+        "policyIdHex": pq_demo_core::harness::hex_encode(&params.policy_id),
+        "txNonce": params.tx_nonce,
+        "dg1HashHex": pq_demo_core::harness::hex_encode(&pq_demo_core::zkpassport::sha256_host(&params.dg1)),
+        "econtentHashHex": pq_demo_core::harness::hex_encode(&pq_demo_core::zkpassport::sha256_host(&params.econtent)),
+        "signedAttrsHashHex": pq_demo_core::harness::hex_encode(&pq_demo_core::zkpassport::sha256_host(&params.signed_attrs)),
     });
-    build_prove_result(&res.metrics, summary, non_zk_rejected)
+    build_prove_result(&metrics, summary, non_zk_rejected)
 }
 
 /// Verify raw `(statement_bytes, proof_bytes)` against the fixed Ring-0 `KERNEL_VK`
