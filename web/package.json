@@ -1,0 +1,39 @@
+{
+  "name": "aztec-pq-demo-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 4173 --strictPort",
+    "build": "vite build",
+    "preview": "vite preview --port 4173 --strictPort --host 127.0.0.1",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@aztec-foundation/bb.js": "6.1.0",
+    "@aztec-labs/aztec.js": "6.1.0",
+    "@aztec-labs/constants": "6.1.0",
+    "@aztec-labs/ethereum": "6.1.0",
+    "@aztec-labs/foundation": "6.1.0",
+    "@aztec-labs/kv-store": "6.1.0",
+    "@aztec-labs/noir-protocol-circuits-types": "6.1.0",
+    "@aztec-labs/pxe": "6.1.0",
+    "@aztec-labs/stdlib": "6.1.0",
+    "@aztec-labs/wallet-sdk": "6.1.0",
+    "@aztec-labs/wallets": "6.1.0",
+    "@noble/curves": "1.7.0",
+    "@noble/hashes": "^1.8.2",
+    "buffer": "^6.0.3",
+    "idb-keyval": "^6.2.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "5.8.3",
+    "vite": "^6.2.0",
+    "vite-plugin-node-polyfills": "^0.23.0"
+  }
+}
