@@ -1,19 +1,22 @@
 # Scenario 2: PQ Ethereum Signature Claim (`EthSigClaim`) Ring-1 contract.
 #
-# Assembled in `eth_sig.rs` after `types.py`, `integers.py`, `aes.py`, and
-# domain/ecall constants (identical pattern to `ring_kernel::mike_bench::dsl`).
+# Self-contained zkdsl (zero external `aztec-zkvm` file includes, zero AES-256-CBC).
+# Optimizations:
+# - Uses secp256k1 GLV endomorphism to split (u1, u2) into four <128-bit signed scalars
+#   (halving doublings 256 -> 128!).
+# - Uses a 16-entry O(1) HeapBuf lookup table + fused `ec_dbl_add(R, Pt)` (5 mulmods
+#   per iteration instead of 7!).
+# - Emits the ClaimNote encrypted log unconstrained off-circuit (`pq-notes` Keccak-CTR+MAC
+#   via `hint_witness` -> `ECALL_EMIT_LOG`), matching v6 `MessageDelivery::onchain_unconstrained()`.
 #
 # Entry ABI (`EntryAbi::Buffer`):
 #   caller `(f0, f1)` = authenticated `acct_signed` (leanSPHINCS) address (`msg_sender`)
 #   `ptr[0..8]` = `[expected_addr_0, expected_addr_1, nonce, msg_len, msg_c0, msg_c1, msg_c2, msg_c3]`
 #   `len_g == GEN ** 8`, `ret_len_g == GEN`
-#
-# Private witness streams:
-#   - `eth_sig_wit`: `[pub_x0, pub_x1, pub_y0, pub_y1, sig_r0, sig_r1, sig_s0, sig_s1, w0, w1]`
-#   - `eth_len_digits`: `[tens, ones]` (used when `10 <= msg_len <= 64`)
-#   - `ec_lam`: streamed 2-cell slope hints `(lam0, lam1)` verified by `mulmod` mod `SECP256K1_P`
-#   - `self_log_secret`: `[sec0, sec1, sec_idx, 0]` for AES-256-CBC encrypted ClaimNote log
-from snark_lib import *
+
+POW2_64 = 18446744073709551616
+U64_MAX = 18446744073709551615
+U32_MAX = 4294967295
 
 # secp256k1 domain parameters (256-bit LE as two 128-bit cells and four 64-bit limbs)
 SECP_P_0 = 340282366920938463463374607427473243183
@@ -35,6 +38,14 @@ SECP_GX_1 = 161825202758953104525843685720298294023
 SECP_GY_0 = 336417762351022071123394393598455764152
 SECP_GY_1 = 96009999919712310848645357523629574312
 
+# secp256k1 GLV endomorphism constants: phi(x, y) = (BETA * x mod P, y) = LAM * (x, y)
+SECP_BETA_0 = 208607208479958882273995761269651866094
+SECP_BETA_1 = 163377774027435252675399434744334922985
+SECP_LAM_0 = 24165657730997595933903783803893300594
+SECP_LAM_1 = 110843475976877322087978384319386379354
+GLV_GX2_0 = 179654851023858145960320611165373239243
+GLV_GX2_1 = 250792540600747156071647132394575635237
+
 # EIP-191 prefix: b"\x19Ethereum Signed Message:\n" (26 bytes)
 PFX_W0 = 8459293254955058457
 PFX_W1 = 7234309766868312173
@@ -44,6 +55,22 @@ PFX_W3_BASE = 2618
 # Byte-swap masks
 BSWAP_M8 = 71777214294589695
 BSWAP_M16 = 281470681808895
+
+
+@inline
+def u64_sub_b(a, b, br):
+    d, c = alu_addc(a, b + U64_MAX, 1 + br)
+    return d, 1 + c
+
+
+def is_zero(x):
+    l0, l1 = f128_unpack(x)
+    return (1 if l1 == 0 else 0) if l0 == 0 else 0
+
+
+@inline
+def eq2(a0, a1, b0, b1):
+    return is_zero(a0 + b0) * is_zero(a1 + b1)
 
 
 def ec_emit_nullifier(nf0, nf1):
@@ -64,110 +91,22 @@ def ec_emit_note(nh0, nh1):
     return abi[3], abi[4]
 
 
-def pack_pair_masked(c1):
-    l1 = StackBuf(2)
-    hint_f128_limbs(l1, c1)
-    assert_in_k(l1[0], l1[1])
-    assert l1[0] + POW2_64 * l1[1] == c1
-    tb = alu_shr(l1[1], 56)
-    l1_m = alu_and(l1[1], 72057594037927935)
-    c1m = l1[0] + POW2_64 * l1_m
-    return c1m, tb
-
-
-def pack_8b(p):
-    acc = p[1]
-    for b in unroll(1, 8):
-        acc = acc + p[GEN ** b] * const(2 ** (8 * b))
-    return acc
-
-
-def pack_ov31(tbs_p):
-    lo_acc = pack_8b(tbs_p) + POW2_64 * pack_8b(tbs_p * GEN ** 8)
-    hi_acc = pack_8b(tbs_p * GEN ** 16)
-    for b in unroll(24, 31):
-        hi_acc = hi_acc + tbs_p[GEN ** b] * const(2 ** (8 * (b - 16)))
-    return lo_acc, hi_acc
-
-
-def emit_packed_cells_rt(tag0, tag1, cells, full_pairs_g, has_odd, pairs_g, ov_fields, n_fields, n_fields_g, linked, u0, u1):
-    fields = HeapBuf(n_fields_g * n_fields_g)
-    tbs = HeapBuf(62)
-    fields[1] = tag0
-    fields[GEN] = tag1
-    for ip in mul_range(1, full_pairs_g):
-        c2 = ip * ip
-        fields[GEN ** 2 * c2] = cells[c2]
-        c1m, tb = pack_pair_masked(cells[c2 * GEN])
-        fields[GEN ** 3 * c2] = c1m
-        tbs[ip] = tb
-    if has_odd == 1:
-        c2 = full_pairs_g * full_pairs_g
-        fields[GEN ** 2 * c2] = cells[c2]
-        fields[GEN ** 3 * c2] = 0
-        tbs[full_pairs_g] = 0
-    end_b = GEN ** 31 if ov_fields == 1 else GEN ** 62
-    rem_g = end_b / pairs_g
-    if rem_g != 1:
-        tbs_tail = tbs * pairs_g
-        for zp in mul_range(1, rem_g):
-            tbs_tail[zp] = 0
-    p2 = pairs_g * pairs_g
-    lo0, hi0 = pack_ov31(tbs)
-    fields[GEN ** 2 * p2] = lo0
-    fields[GEN ** 3 * p2] = hi0
-    if ov_fields == 2:
-        lo1, hi1 = pack_ov31(tbs * GEN ** 31)
-        fields[GEN ** 4 * p2] = lo1
-        fields[GEN ** 5 * p2] = hi1
+def ec_emit_unconstrained_log(u0, u1):
+    # 6 fields = 12 cells: [tag, ct0, ct1, ct2, ct3, mac] (off-circuit pq-notes Keccak-CTR+MAC)
+    log_buf = StackBuf(12)
+    hint_witness(log_buf, "eth_pq_log")
     abi = StackBuf(6)
     abi[0] = EC_TAG_EMIT_LOG
-    abi[1] = fields
-    abi[2] = n_fields
-    abi[3] = linked
+    abi[1] = addr(log_buf)
+    abi[2] = 6
+    abi[3] = 1
     abi[4] = u0
     abi[5] = u1
     ecall(addr(abi))
     return
 
 
-@inline
-def emit_packed_cells(tag0, tag1, cells, n_cells: Const, linked, u0, u1):
-    pairs = const((n_cells + 1) // 2)
-    has_odd = const(n_cells % 2)
-    full_pairs = const(n_cells // 2)
-    ov_fields = const((pairs + 30) // 31)
-    n_fields = const(1 + pairs + ov_fields)
-    emit_packed_cells_rt(tag0, tag1, cells, GEN ** full_pairs, has_odd, GEN ** pairs, ov_fields, n_fields, GEN ** n_fields, linked, u0, u1)
-    return
-
-
-def encrypt_and_emit_note(aes, s0, s1, idx, pt, pt_cells: Const, linked, u0, u1):
-    body = HeapBuf(GEN ** const(pt_cells + 1))
-    hdr = HeapBuf(1)
-    ct = HeapBuf(GEN ** const(pt_cells + 2))
-    t0, t1 = kh4(K_LTAG_0, K_LTAG_1, s0, s1, idx, 0)
-    k0, k1 = kh4(K_AESK_0, K_AESK_1, s0, s1, t0, t1)
-    hi0, _ = kh4(K_AEHI_0, K_AEHI_1, s0, s1, t0, t1)
-    bi0, _ = kh4(K_AEBI_0, K_AEBI_1, s0, s1, t0, t1)
-    for i in unroll(0, pt_cells):
-        body[GEN ** i] = pt[GEN ** i]
-    body[GEN ** pt_cells] = 21351050473470648687898014583954083856
-    hdr[1] = const((16 * (pt_cells + 1)) // 256 + ((16 * (pt_cells + 1)) % 256) * 256) + 18682169164286817601910762760959819776
-    rk = aes_key_schedule(aes, k0, k1)
-    aes_cbc_encrypt(aes, rk, hi0, hdr, GEN, ct)
-    aes_cbc_encrypt(aes, rk, bi0, body, GEN ** const(pt_cells + 1), ct * GEN)
-    emit_packed_cells(t0, t1, ct, const(pt_cells + 2), linked, u0, u1)
-    return
-
-
-def kh4(k0, k1, a0, a1, b0, b1):
-    raw = StackBuf(2)
-    keccak_cells([k0, k1, a0, a1, b0, b1], raw)
-    return raw[0], raw[1]
-
-
-# ---- 256-bit unsigned arithmetic & secp256k1 field ops (0 mulmods for add/sub/cmp) ----
+# ---- 256-bit unsigned arithmetic & secp256k1 field ops ----
 
 def f128_unpack(x):
     l = StackBuf(2)
@@ -190,7 +129,6 @@ def u256_lt(a0, a1, b0, b1):
 
 
 def u256_add_mod_p(a0, a1, b0, b1):
-    # Precondition: 0 <= a, b < SECP256K1_P. Result guaranteed in [0, P).
     al0, al1 = f128_unpack(a0)
     ah0, ah1 = f128_unpack(a1)
     bl0, bl1 = f128_unpack(b0)
@@ -203,7 +141,25 @@ def u256_add_mod_p(a0, a1, b0, b1):
     t1, br1 = u64_sub_b(s1, SECP_P_W1, br0)
     t2, br2 = u64_sub_b(s2, SECP_P_W2, br1)
     t3, br = u64_sub_b(s3, SECP_P_W3, br2)
-    # Subtract P iff cy == 1 or br == 0 (since s = a + b < 2P < 2^256 + P).
+    use_t = cy + (1 + cy) * (1 + br)
+    r0 = s0 + use_t * (s0 + t0)
+    r1 = s1 + use_t * (s1 + t1)
+    r2 = s2 + use_t * (s2 + t2)
+    r3 = s3 + use_t * (s3 + t3)
+    return r0 + POW2_64 * r1, r2 + POW2_64 * r3
+
+
+def u256_dbl_mod_p(a0, a1):
+    al0, al1 = f128_unpack(a0)
+    ah0, ah1 = f128_unpack(a1)
+    s0, c0 = alu_addc(al0, al0, 0)
+    s1, c1 = alu_addc(al1, al1, c0)
+    s2, c2 = alu_addc(ah0, ah0, c1)
+    s3, cy = alu_addc(ah1, ah1, c2)
+    t0, br0 = u64_sub_b(s0, SECP_P_W0, 0)
+    t1, br1 = u64_sub_b(s1, SECP_P_W1, br0)
+    t2, br2 = u64_sub_b(s2, SECP_P_W2, br1)
+    t3, br = u64_sub_b(s3, SECP_P_W3, br2)
     use_t = cy + (1 + cy) * (1 + br)
     r0 = s0 + use_t * (s0 + t0)
     r1 = s1 + use_t * (s1 + t1)
@@ -213,7 +169,6 @@ def u256_add_mod_p(a0, a1, b0, b1):
 
 
 def u256_sub_mod_p(a0, a1, b0, b1):
-    # Precondition: 0 <= a, b < SECP256K1_P. Result guaranteed in [0, P).
     al0, al1 = f128_unpack(a0)
     ah0, ah1 = f128_unpack(a1)
     bl0, bl1 = f128_unpack(b0)
@@ -271,7 +226,6 @@ def mm_sub(a0, a1, b0, b1, c0, c1, p0, p1):
 
 
 def bswap64(x):
-    # Swap 8 bytes of a u64 word using parallel masks.
     x1 = alu_and(alu_shr(x, 8), BSWAP_M8) + alu_shl(alu_and(x, BSWAP_M8), 8)
     x2 = alu_and(alu_shr(x1, 16), BSWAP_M16) + alu_shl(alu_and(x1, BSWAP_M16), 16)
     return alu_shr(x2, 32) + alu_shl(alu_and(x2, U32_MAX), 32)
@@ -286,7 +240,6 @@ def u256_to_be_cells(x0, x1):
 # ---- EIP-191 variable-length hashing (1 <= msg_len <= 64) ----
 
 def check_cell_zero_past(cell, rem):
-    # Soundly verify all bytes at index >= rem (0 <= rem <= 16) inside `cell` are zero.
     if rem == 0:
         assert cell == 0
         return
@@ -307,7 +260,6 @@ def check_cell_zero_past(cell, rem):
 
 
 def mask_msg_tail(c0, c1, c2, c3, msg_len):
-    # Verify bytes at index >= msg_len across the 4 message cells (64 bytes) are zero.
     _, b16 = u64_sub_b(msg_len, 16, 0)
     if b16 == 1:
         check_cell_zero_past(c0, msg_len)
@@ -346,7 +298,6 @@ def keccak_eip191_branch(eip, total_len, lo: Const, hi: Const):
 
 
 def compute_eip191_digest(c0, c1, c2, c3, msg_len):
-    # Verify 1 <= msg_len <= 64 and all trailing message bytes are zero.
     assert_in_k(msg_len, 0)
     _, br_lo = u64_sub_b(msg_len, 1, 0)
     assert br_lo == 0
@@ -413,7 +364,7 @@ def compute_eip191_digest(c0, c1, c2, c3, msg_len):
     return keccak_eip191_branch(eip, tlen[0], 38, 92)
 
 
-# ---- Checked 256-bit bit decomposition & secp256k1 affine EC ops ----
+# ---- Checked 128-bit bit decomposition & GLV affine secp256k1 EC ops ----
 
 def check_bits_128(bits_p, cell):
     bvals = HeapBuf(16)
@@ -437,32 +388,38 @@ def check_bits_128(bits_p, cell):
     return
 
 
+def ec_neg(x0, x1, y0, y1, inf):
+    if inf == 1:
+        return 0, 0, 0, 0, 1
+    if is_zero(y0) * is_zero(y1) == 1:
+        return x0, x1, 0, 0, 0
+    ny0, ny1 = u256_sub_mod_p(0, 0, y0, y1)
+    return x0, x1, ny0, ny1, 0
+
+
 def ec_dbl(x10, x11, y10, y11):
-    # Complete affine doubling on secp256k1 (a = 0) with witnessed slope checked by mulmod mod P.
-    # Uses 4 mulmods (x^2, lam*2y == 3x^2, x3 = lam^2 - 2x, y3 = lam*(x - x3) - y).
     yz = is_zero(y10) * is_zero(y11)
     if yz == 1:
         return 0, 0, 0, 0, 1
     xsq0, xsq1 = mm_add(x10, x11, x10, x11, 0, 0, SECP_P_0, SECP_P_1)
-    txsq0, txsq1 = u256_add_mod_p(xsq0, xsq1, xsq0, xsq1)
+    txsq0, txsq1 = u256_dbl_mod_p(xsq0, xsq1)
     num0, num1 = u256_add_mod_p(txsq0, txsq1, xsq0, xsq1)
-    den0, den1 = u256_add_mod_p(y10, y11, y10, y11)
+    den0, den1 = u256_dbl_mod_p(y10, y11)
     lam = StackBuf(2)
     hint_witness(lam, "ec_lam")
     assert u256_lt(lam[0], lam[1], SECP_P_0, SECP_P_1) == 1
     lhs0, lhs1 = mm_add(lam[0], lam[1], den0, den1, 0, 0, SECP_P_0, SECP_P_1)
     assert lhs0 == num0
     assert lhs1 == num1
-    twox0, twox1 = u256_add_mod_p(x10, x11, x10, x11)
+    twox0, twox1 = u256_dbl_mod_p(x10, x11)
     x30, x31 = mm_sub(lam[0], lam[1], lam[0], lam[1], twox0, twox1, SECP_P_0, SECP_P_1)
     dx0, dx1 = u256_sub_mod_p(x10, x11, x30, x31)
     y30, y31 = mm_sub(lam[0], lam[1], dx0, dx1, y10, y11, SECP_P_0, SECP_P_1)
     return x30, x31, y30, y31, 0
 
 
-def ec_add(x10, x11, y10, y11, x20, x21, y20, y21):
-    # Complete affine addition on secp256k1 handling P1 == P2 (dbl) and P1 == -P2 (O).
-    # Distinct-x case uses 3 mulmods (lam*(x2-x1) == y2-y1, x3 = lam^2 - (x1+x2), y3 = lam*(x1-x3) - y1).
+def ec_add_nz(x10, x11, y10, y11, x20, x21, y20, y21):
+    # Complete affine addition for non-infinity points.
     eq_x = eq2(x10, x11, x20, x21)
     if eq_x == 1:
         eq_y = eq2(y10, y11, y20, y21)
@@ -484,109 +441,225 @@ def ec_add(x10, x11, y10, y11, x20, x21, y20, y21):
     return x30, x31, y30, y31, 0
 
 
-def shamir_mul(u10, u11, u20, u21, qx0, qx1, qy0, qy1):
-    # Full 256-bit Shamir's trick R = u1*G + u2*Q with checked bit decompositions.
-    bu1 = HeapBuf(256)
-    bu2 = HeapBuf(256)
-    hint_decompose_bits(bu1, u10, 128)
-    hint_decompose_bits(bu1 * GEN ** 128, u11, 128)
-    check_bits_128(bu1, u10)
-    check_bits_128(bu1 * GEN ** 128, u11)
-    hint_decompose_bits(bu2, u20, 128)
-    hint_decompose_bits(bu2 * GEN ** 128, u21, 128)
-    check_bits_128(bu2, u20)
-    check_bits_128(bu2 * GEN ** 128, u21)
+def ec_add_opt(x10, x11, y10, y11, inf1, x20, x21, y20, y21, inf2):
+    if inf1 == 1:
+        return x20, x21, y20, y21, inf2
+    if inf2 == 1:
+        return x10, x11, y10, y11, 0
+    return ec_add_nz(x10, x11, y10, y11, x20, x21, y20, y21)
 
-    gqx0, gqx1, gqy0, gqy1, gq_inf = ec_add(SECP_GX_0, SECP_GX_1, SECP_GY_0, SECP_GY_1, qx0, qx1, qy0, qy1)
 
-    # Accumulator state: 257 entries of 5 cells (x0, x1, y0, y1, inf).
-    st = HeapBuf(1285)
+def ec_dbl_add(x10, x11, y10, y11, x20, x21, y20, y21):
+    # Fused 2P + Q = (P + Q) + P for non-infinity P, Q with P.x != Q.x (5 mulmods vs 7!).
+    dx0, dx1 = u256_sub_mod_p(x20, x21, x10, x11)
+    dy0, dy1 = u256_sub_mod_p(y20, y21, y10, y11)
+    l1 = StackBuf(2)
+    hint_witness(l1, "ec_lam")
+    assert u256_lt(l1[0], l1[1], SECP_P_0, SECP_P_1) == 1
+    chk1_0, chk1_1 = mm_add(l1[0], l1[1], dx0, dx1, 0, 0, SECP_P_0, SECP_P_1)
+    assert chk1_0 == dy0
+    assert chk1_1 == dy1
+
+    sx0, sx1 = u256_add_mod_p(x10, x11, x20, x21)
+    x30, x31 = mm_sub(l1[0], l1[1], l1[0], l1[1], sx0, sx1, SECP_P_0, SECP_P_1)
+
+    if eq2(x30, x31, x10, x11) == 1:
+        # Rare degenerate case: S.x == P.x -> compute y3 and fall back to ec_add_nz(S, P).
+        y30, y31 = mm_sub(l1[0], l1[1], 0, 0, y10, y11, SECP_P_0, SECP_P_1)
+        return ec_add_nz(x30, x31, y30, y31, x10, x11, y10, y11)
+
+    # Normal path: (lam1 + lam2) * (x1 - x3) == 2 * y1 (mod P) — skips computing y3 completely!
+    d13_0, d13_1 = u256_sub_mod_p(x10, x11, x30, x31)
+    two_y0, two_y1 = u256_dbl_mod_p(y10, y11)
+    l2 = StackBuf(2)
+    hint_witness(l2, "ec_lam")
+    assert u256_lt(l2[0], l2[1], SECP_P_0, SECP_P_1) == 1
+    ls0, ls1 = u256_add_mod_p(l1[0], l1[1], l2[0], l2[1])
+    chk2_0, chk2_1 = mm_add(ls0, ls1, d13_0, d13_1, 0, 0, SECP_P_0, SECP_P_1)
+    assert chk2_0 == two_y0
+    assert chk2_1 == two_y1
+
+    s13_0, s13_1 = u256_add_mod_p(x10, x11, x30, x31)
+    x40, x41 = mm_sub(l2[0], l2[1], l2[0], l2[1], s13_0, s13_1, SECP_P_0, SECP_P_1)
+    d14_0, d14_1 = u256_sub_mod_p(x10, x11, x40, x41)
+    y40, y41 = mm_sub(l2[0], l2[1], d14_0, d14_1, y10, y11, SECP_P_0, SECP_P_1)
+    return x40, x41, y40, y41, 0
+
+
+def glv_check_split(u0, u1, s1, k1, s2, k2):
+    # Verify u ≡ (-1)^s1 * k1 + (-1)^s2 * k2 * LAM (mod N) with s1, s2 ∈ {0, 1}, k1, k2 < 2^128.
+    assert s1 * (1 + s1) == 0
+    assert s2 * (1 + s2) == 0
+    t1 = StackBuf(2)
+    if s1 == 0:
+        t1[0] = k1
+        t1[1] = 0
+    else:
+        n10, n11 = mm_sub(0, 0, 0, 0, k1, 0, SECP_N_0, SECP_N_1)
+        t1[0] = n10
+        t1[1] = n11
+    k2l0, k2l1 = mm_add(k2, 0, SECP_LAM_0, SECP_LAM_1, 0, 0, SECP_N_0, SECP_N_1)
+    t2 = StackBuf(2)
+    if s2 == 0:
+        t2[0] = k2l0
+        t2[1] = k2l1
+    else:
+        n20, n21 = mm_sub(0, 0, 0, 0, k2l0, k2l1, SECP_N_0, SECP_N_1)
+        t2[0] = n20
+        t2[1] = n21
+    sum0, sum1 = mm_add(1, 0, t1[0], t1[1], t2[0], t2[1], SECP_N_0, SECP_N_1)
+    assert sum0 == u0
+    assert sum1 == u1
+    return
+
+
+def glv_tbl_set(tx0, tx1, ty0, ty1, tinf, idx_g: Const, x0, x1, y0, y1, inf):
+    tx0[idx_g] = x0
+    tx1[idx_g] = x1
+    ty0[idx_g] = y0
+    ty1[idx_g] = y1
+    tinf[idx_g] = inf
+    return
+
+
+def glv_tbl_add(tx0, tx1, ty0, ty1, tinf, dst_g: Const, src_g: Const, px0, px1, py0, py1):
+    ax0, ax1, ay0, ay1, ainf = ec_add_opt(tx0[src_g], tx1[src_g], ty0[src_g], ty1[src_g], tinf[src_g], px0, px1, py0, py1, 0)
+    glv_tbl_set(tx0, tx1, ty0, ty1, tinf, dst_g, ax0, ax1, ay0, ay1, ainf)
+    return
+
+
+def glv_sign_pt(x0, x1, y0, y1, s):
+    if s == 1:
+        nx0, nx1, ny0, ny1, ninf = ec_neg(x0, x1, y0, y1, 0)
+        return nx0, nx1, ny0, ny1, ninf
+    return x0, x1, y0, y1, 0
+
+
+def shamir_glv_mul(u10, u11, u20, u21, qx0, qx1, qy0, qy1):
+    # 4-scalar 128-bit GLV Shamir's trick: R = u1*G + u2*Q in ONLY 128 iterations!
+    gs = StackBuf(8)
+    hint_witness(gs, "glv_split")
+    s1 = gs[0]
+    k1 = gs[1]
+    s2 = gs[2]
+    k2 = gs[3]
+    s3 = gs[4]
+    k3 = gs[5]
+    s4 = gs[6]
+    k4 = gs[7]
+    glv_check_split(u10, u11, s1, k1, s2, k2)
+    glv_check_split(u20, u21, s3, k3, s4, k4)
+
+    # Signed base points: P0=±G, P1=±phi(G), P2=±Q, P3=±phi(Q)
+    p0x0, p0x1, p0y0, p0y1, _ = glv_sign_pt(SECP_GX_0, SECP_GX_1, SECP_GY_0, SECP_GY_1, s1)
+    p1x0, p1x1, p1y0, p1y1, _ = glv_sign_pt(GLV_GX2_0, GLV_GX2_1, SECP_GY_0, SECP_GY_1, s2)
+    qpx0, qpx1 = mm_add(SECP_BETA_0, SECP_BETA_1, qx0, qx1, 0, 0, SECP_P_0, SECP_P_1)
+    p2x0, p2x1, p2y0, p2y1, _ = glv_sign_pt(qx0, qx1, qy0, qy1, s3)
+    p3x0, p3x1, p3y0, p3y1, _ = glv_sign_pt(qpx0, qpx1, qy0, qy1, s4)
+
+    # Build 16-entry subset lookup table in 5 parallel HeapBuf(16) arrays (O(1) read!).
+    tx0 = HeapBuf(16)
+    tx1 = HeapBuf(16)
+    ty0 = HeapBuf(16)
+    ty1 = HeapBuf(16)
+    tinf = HeapBuf(16)
+    bk1 = HeapBuf(128)
+    bk2 = HeapBuf(128)
+    bk3 = HeapBuf(128)
+    bk4 = HeapBuf(128)
+    st = HeapBuf(645)  # 129 entries * 5 cells
+
+    glv_tbl_set(tx0, tx1, ty0, ty1, tinf, 1, 0, 0, 0, 0, 1)
+    glv_tbl_set(tx0, tx1, ty0, ty1, tinf, GEN ** 1, p0x0, p0x1, p0y0, p0y1, 0)
+    glv_tbl_set(tx0, tx1, ty0, ty1, tinf, GEN ** 2, p1x0, p1x1, p1y0, p1y1, 0)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 3, GEN ** 1, p1x0, p1x1, p1y0, p1y1)
+    glv_tbl_set(tx0, tx1, ty0, ty1, tinf, GEN ** 4, p2x0, p2x1, p2y0, p2y1, 0)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 5, GEN ** 1, p2x0, p2x1, p2y0, p2y1)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 6, GEN ** 2, p2x0, p2x1, p2y0, p2y1)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 7, GEN ** 3, p2x0, p2x1, p2y0, p2y1)
+    glv_tbl_set(tx0, tx1, ty0, ty1, tinf, GEN ** 8, p3x0, p3x1, p3y0, p3y1, 0)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 9, GEN ** 1, p3x0, p3x1, p3y0, p3y1)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 10, GEN ** 2, p3x0, p3x1, p3y0, p3y1)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 11, GEN ** 3, p3x0, p3x1, p3y0, p3y1)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 12, GEN ** 4, p3x0, p3x1, p3y0, p3y1)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 13, GEN ** 5, p3x0, p3x1, p3y0, p3y1)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 14, GEN ** 6, p3x0, p3x1, p3y0, p3y1)
+    glv_tbl_add(tx0, tx1, ty0, ty1, tinf, GEN ** 15, GEN ** 7, p3x0, p3x1, p3y0, p3y1)
+
+    # Checked 128-bit decompositions of the 4 half-scalars.
+    hint_decompose_bits(bk1, k1, 128)
+    check_bits_128(bk1, k1)
+    hint_decompose_bits(bk2, k2, 128)
+    check_bits_128(bk2, k2)
+    hint_decompose_bits(bk3, k3, 128)
+    check_bits_128(bk3, k3)
+    hint_decompose_bits(bk4, k4, 128)
+    check_bits_128(bk4, k4)
+
+    # 128-step MSB-to-LSB fused 2R + Pt loop.
     st[1] = 0
     st[GEN] = 0
     st[GEN ** 2] = 0
     st[GEN ** 3] = 0
     st[GEN ** 4] = 1
 
-    for r in mul_range(1, GEN ** 256):
+    for r in mul_range(1, GEN ** 128):
         cur = st * r ** 5
         nxt = cur * GEN ** 5
-        pos = GEN ** 255 / r
-        b1 = bu1[pos]
-        b2 = bu2[pos]
+        pos = GEN ** 127 / r
+        b1 = bk1[pos]
+        b2 = bk2[pos]
+        b3 = bk3[pos]
+        b4 = bk4[pos]
+        g1 = GEN if b1 == 1 else 1
+        g2 = GEN ** 2 if b2 == 1 else 1
+        g3 = GEN ** 4 if b3 == 1 else 1
+        g4 = GEN ** 8 if b4 == 1 else 1
+        idx_g = g1 * g2 * g3 * g4
+
         rx0 = cur[1]
         rx1 = cur[GEN]
         ry0 = cur[GEN ** 2]
         ry1 = cur[GEN ** 3]
         rinf = cur[GEN ** 4]
+        px0 = tx0[idx_g]
+        px1 = tx1[idx_g]
+        py0 = ty0[idx_g]
+        py1 = ty1[idx_g]
+        pinf = tinf[idx_g]
 
-        # Double step (skip when accumulator is point at infinity O).
-        dx = StackBuf(5)
         if rinf == 1:
-            dx[0] = 0
-            dx[1] = 0
-            dx[2] = 0
-            dx[3] = 0
-            dx[4] = 1
+            nxt[1] = px0
+            nxt[GEN] = px1
+            nxt[GEN ** 2] = py0
+            nxt[GEN ** 3] = py1
+            nxt[GEN ** 4] = pinf
         else:
-            tx0, tx1, ty0, ty1, ti = ec_dbl(rx0, rx1, ry0, ry1)
-            dx[0] = tx0
-            dx[1] = tx1
-            dx[2] = ty0
-            dx[3] = ty1
-            dx[4] = ti
-
-        # Select table point P = b1*G + b2*Q.
-        pt = StackBuf(5)
-        if b1 == 0:
-            if b2 == 0:
-                pt[0] = 0
-                pt[1] = 0
-                pt[2] = 0
-                pt[3] = 0
-                pt[4] = 1
+            if pinf == 1:
+                dx0, dx1, dy0, dy1, di = ec_dbl(rx0, rx1, ry0, ry1)
+                nxt[1] = dx0
+                nxt[GEN] = dx1
+                nxt[GEN ** 2] = dy0
+                nxt[GEN ** 3] = dy1
+                nxt[GEN ** 4] = di
             else:
-                pt[0] = qx0
-                pt[1] = qx1
-                pt[2] = qy0
-                pt[3] = qy1
-                pt[4] = 0
-        else:
-            if b2 == 0:
-                pt[0] = SECP_GX_0
-                pt[1] = SECP_GX_1
-                pt[2] = SECP_GY_0
-                pt[3] = SECP_GY_1
-                pt[4] = 0
-            else:
-                pt[0] = gqx0
-                pt[1] = gqx1
-                pt[2] = gqy0
-                pt[3] = gqy1
-                pt[4] = gq_inf
+                if eq2(rx0, rx1, px0, px1) == 0:
+                    ax0, ax1, ay0, ay1, ai = ec_dbl_add(rx0, rx1, ry0, ry1, px0, px1, py0, py1)
+                    nxt[1] = ax0
+                    nxt[GEN] = ax1
+                    nxt[GEN ** 2] = ay0
+                    nxt[GEN ** 3] = ay1
+                    nxt[GEN ** 4] = ai
+                else:
+                    dx0, dx1, dy0, dy1, di = ec_dbl(rx0, rx1, ry0, ry1)
+                    ax0, ax1, ay0, ay1, ai = ec_add_opt(dx0, dx1, dy0, dy1, di, px0, px1, py0, py1, 0)
+                    nxt[1] = ax0
+                    nxt[GEN] = ax1
+                    nxt[GEN ** 2] = ay0
+                    nxt[GEN ** 3] = ay1
+                    nxt[GEN ** 4] = ai
 
-        # Add step handling O on either side.
-        if pt[4] == 1:
-            nxt[1] = dx[0]
-            nxt[GEN] = dx[1]
-            nxt[GEN ** 2] = dx[2]
-            nxt[GEN ** 3] = dx[3]
-            nxt[GEN ** 4] = dx[4]
-        else:
-            if dx[4] == 1:
-                nxt[1] = pt[0]
-                nxt[GEN] = pt[1]
-                nxt[GEN ** 2] = pt[2]
-                nxt[GEN ** 3] = pt[3]
-                nxt[GEN ** 4] = 0
-            else:
-                ax0, ax1, ay0, ay1, ai = ec_add(dx[0], dx[1], dx[2], dx[3], pt[0], pt[1], pt[2], pt[3])
-                nxt[1] = ax0
-                nxt[GEN] = ax1
-                nxt[GEN ** 2] = ay0
-                nxt[GEN ** 3] = ay1
-                nxt[GEN ** 4] = ai
-
-    last = st * GEN ** 1280
+    last = st * GEN ** 640
     return last[1], last[GEN], last[GEN ** 2], last[GEN ** 3], last[GEN ** 4]
 
 
@@ -596,7 +669,6 @@ def entry(f0, f1, ptr, len_g, ret_len_g, tag, self0, self1):
     assert len_g == GEN ** 8
     assert ret_len_g == GEN
 
-    # Read signed call arguments bound by `acct_signed` (leanSPHINCS).
     ea0 = ptr[1]
     ea1 = ptr[GEN]
     nonce = ptr[GEN ** 2]
@@ -606,12 +678,11 @@ def entry(f0, f1, ptr, len_g, ret_len_g, tag, self0, self1):
     mc2 = ptr[GEN ** 6]
     mc3 = ptr[GEN ** 7]
 
-    # Assert expected_eth_addr fits in 20 bytes (upper 12 bytes of ea1 are 0).
     ea1_lo, ea1_hi = f128_unpack(ea1)
     assert ea1_hi == 0
     assert alu_shr(ea1_lo, 32) == 0
 
-    # 1. Compute real EIP-191 digest inside Ring-1 using native Keccak-256.
+    # 1. Real EIP-191 digest in Ring-1 using native Keccak-256.
     z0, z1 = compute_eip191_digest(mc0, mc1, mc2, mc3, msg_len)
 
     # 2. Load ECDSA witness: (pub_x, pub_y, sig_r, sig_s, w).
@@ -628,7 +699,7 @@ def entry(f0, f1, ptr, len_g, ret_len_g, tag, self0, self1):
     w0 = wit[8]
     w1 = wit[9]
 
-    # 3. Range checks: 1 <= r < N, 1 <= s <= N/2 (low-S), qx < P, qy < P, 1 <= w < N.
+    # 3. Canonical bounds: 1 <= r < N, 1 <= s <= N/2 (low-S), qx < P, qy < P, 1 <= w < N.
     assert is_zero(r0) * is_zero(r1) == 0
     assert u256_lt(r0, r1, SECP_N_0, SECP_N_1) == 1
     assert is_zero(s0) * is_zero(s1) == 0
@@ -649,19 +720,18 @@ def entry(f0, f1, ptr, len_g, ret_len_g, tag, self0, self1):
     one0, one1 = mm_add(s0, s1, w0, w1, 0, 0, SECP_N_0, SECP_N_1)
     assert one0 == 1
     assert one1 == 0
-    # Convert 32-byte digest from LE byte cells to 256-bit big-endian integer scalar for ECDSA.
     zb0, zb1 = u256_to_be_cells(z0, z1)
     u10, u11 = mm_add(zb0, zb1, w0, w1, 0, 0, SECP_N_0, SECP_N_1)
     u20, u21 = mm_add(r0, r1, w0, w1, 0, 0, SECP_N_0, SECP_N_1)
 
-    # 6. Full 256-bit Shamir scalar multiplication R = u1*G + u2*Q.
-    rx0, rx1, _, _, rinf = shamir_mul(u10, u11, u20, u21, qx0, qx1, qy0, qy1)
+    # 6. GLV 4-scalar 128-bit Shamir multiplication with fused 2R + Pt.
+    rx0, rx1, _, _, rinf = shamir_glv_mul(u10, u11, u20, u21, qx0, qx1, qy0, qy1)
     assert rinf == 0
     xmod0, xmod1 = mm_add(rx0, rx1, 1, 0, 0, 0, SECP_N_0, SECP_N_1)
     assert xmod0 == r0
     assert xmod1 == r1
 
-    # 7. Derive Ethereum address Keccak-256(pub_x_be || pub_y_be)[12..32] and assert == expected.
+    # 7. Recover Ethereum address Keccak-256(pub_x_be || pub_y_be)[12..32] == expected.
     pxb0, pxb1 = u256_to_be_cells(qx0, qx1)
     pyb0, pyb1 = u256_to_be_cells(qy0, qy1)
     ah = StackBuf(2)
@@ -673,30 +743,18 @@ def entry(f0, f1, ptr, len_g, ret_len_g, tag, self0, self1):
     assert rec0 == ea0
     assert rec1 == ea1
 
-    # 8. Emit scoped uniqueness nullifier bound to domain + eth_addr + eip191_digest + nonce.
+    # 8. Emit scoped uniqueness nullifier.
     nf = StackBuf(2)
     keccak_cells([K_ETH_CLAIM_0, K_ETH_CLAIM_1, ea0, ea1, z0, z1, nonce, 0], nf)
     ec_emit_nullifier(nf[0], nf[1])
 
-    # 9. Emit private ClaimNote bound to caller + eth_addr + eip191_digest + nonce.
+    # 9. Emit private ClaimNote.
     nh = StackBuf(2)
     keccak_cells([K_CLAIM_NOTE_0, K_CLAIM_NOTE_1, f0, f1, ea0, ea1, z0, z1, nonce, 0], nh)
     un0, un1 = ec_emit_note(nh[0], nh[1])
 
-    # 10. Emit AES-256-CBC encrypted ClaimNote log linked to emitted note.
-    aes = aes_tables()
-    sec = StackBuf(4)
-    hint_witness(sec, "self_log_secret")
-    pt = HeapBuf(8)
-    pt[1] = f0
-    pt[GEN] = f1
-    pt[GEN ** 2] = ea0
-    pt[GEN ** 3] = ea1
-    pt[GEN ** 4] = z0
-    pt[GEN ** 5] = z1
-    pt[GEN ** 6] = nonce
-    pt[GEN ** 7] = 0
-    encrypt_and_emit_note(aes, sec[0], sec[1], sec[2], pt, 8, 1, un0, un1)
+    # 10. Emit unconstrained off-circuit pq-notes encrypted ClaimNote log.
+    ec_emit_unconstrained_log(un0, un1)
 
     rb = StackBuf(1)
     rb[0] = 1

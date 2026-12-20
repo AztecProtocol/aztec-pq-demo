@@ -46,6 +46,7 @@ interface RawPqProveResult {
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
 
+let activeBaseUrl = new URL('../', self.location.href).href;
 let wasmModPromise: Promise<{ mod: PqWasmModule; threads: number }> | null = null;
 const lastArtifacts = new Map<
   ScenarioId,
@@ -74,16 +75,17 @@ function formatError(err: unknown, mod?: PqWasmModule): string {
 async function ensureWasm(requestId: number, scenario: ScenarioId, requestedThreads?: number) {
   if (!wasmModPromise) {
     wasmModPromise = (async () => {
+      const jsUrl = new URL('pq-wasm/pq_demo_wasm.js', activeBaseUrl).href;
+      const wasmUrl = new URL('pq-wasm/pq_demo_wasm_bg.wasm', activeBaseUrl).href;
       post({
         type: 'status',
         requestId,
         scenario,
         phase: 'init_wasm',
-        message: 'Loading local PQ zkVM WASM module (/pq-wasm/pq_demo_wasm.js)…',
+        message: 'Loading local PQ zkVM WASM module (pq-wasm/pq_demo_wasm.js)…',
       });
-      const url = '/pq-wasm/pq_demo_wasm.js';
-      const mod = (await import(/* @vite-ignore */ url)) as PqWasmModule;
-      await mod.default();
+      const mod = (await import(/* @vite-ignore */ jsUrl)) as PqWasmModule;
+      await mod.default({ module_or_path: wasmUrl });
 
       const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
       const isolated = Boolean((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated);
@@ -280,6 +282,9 @@ async function handleTamper(msg: Extract<PqWorkerRequest, { type: 'tamper' }>): 
 
 ctx.onmessage = (ev: MessageEvent<PqWorkerRequest>) => {
   const msg = ev.data;
+  if (msg.baseUrl) {
+    activeBaseUrl = msg.baseUrl;
+  }
   if (msg.type === 'prove') {
     void handleProve(msg);
   } else if (msg.type === 'tamper') {

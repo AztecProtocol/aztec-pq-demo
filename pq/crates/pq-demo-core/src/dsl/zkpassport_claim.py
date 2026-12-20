@@ -25,13 +25,7 @@
 DOM_ZKPASSPORT_NULL = 1514950734
 DOM_CRED_NOTE = 1129465156
 
-# Domain separators for secret-keyed encrypted credential log (keccak256 of versioned labels).
-DOM_LOG_TAG_0 = 220796844816930323180578511533445733392
-DOM_LOG_TAG_1 = 277896947188685099459692698614932762143
-DOM_LOG_KEY_0 = 107602252542495072407948288853638127256
-DOM_LOG_KEY_1 = 242629049450562237550574257620160284771
-DOM_LOG_MAC_0 = 134955901691607114992046462924107851806
-DOM_LOG_MAC_1 = 15586556014306157654742576825343495465
+# Unconstrained off-circuit `pq-notes` Keccak-CTR+MAC log emission (matching v6 MessageDelivery::onchain_unconstrained).
 
 # Pinned CSCA Merkle root (fixtures/crypto-vectors/vectors.json `csca_merkle_root_hex`).
 K_CSCA_ROOT_0 = 13430896840414439589659477506684548239
@@ -315,8 +309,8 @@ def entry(f0, f1, ptr, len_g, ret_len_g, tag, self0, self1):
     sa_w = HeapBuf(8)
     dg1_b = HeapBuf(32)
     ec_b = HeapBuf(32)
-    rsa_n = HeapBuf(16)
-    rsa_sig = HeapBuf(16)
+    rsa_n = HeapBuf(18)
+    rsa_sig = HeapBuf(18)
     sibs = HeapBuf(32)
     hint_witness(dg1[0:93], "zkp_dg1")
     hint_witness(ec[0:61], "zkp_econtent")
@@ -396,29 +390,48 @@ def entry(f0, f1, ptr, len_g, ret_len_g, tag, self0, self1):
     sha256_hash_bytes_le119(k_tab, sa, 74, sa_w)
 
     # 5. Verify RSA-2048 PKCS#1 v1.5 (e = 65537) signature over SHA-256(SignedAttributes).
-    hint_witness(rsa_n[0:16], "zkp_rsa_n")
-    hint_witness(rsa_sig[0:16], "zkp_rsa_sig")
+    hint_witness(rsa_n[0:18], "zkp_rsa_n")
+    hint_witness(rsa_sig[0:18], "zkp_rsa_sig")
     rsa_verify_pkcs1_sha256(rsa_sig, rsa_n, sa_w)
 
-    # 6. Compute dsc_leaf = Keccak-256(N_be) and verify depth-16 CSCA Merkle inclusion
+    # 6. Repack 18x120-bit LE limbs of rsa_n into 16x128-bit BE cells, compute
+    #    dsc_leaf = Keccak-256(N_be), and verify depth-16 CSCA Merkle inclusion
     #    directly against the pinned constant root (K_CSCA_ROOT_0, K_CSCA_ROOT_1).
+    lo0, hi0 = rsa_split_f128(rsa_n[GEN ** 0])
+    lo1, hi1 = rsa_split_f128(rsa_n[GEN ** 1])
+    lo2, hi2 = rsa_split_f128(rsa_n[GEN ** 2])
+    lo3, hi3 = rsa_split_f128(rsa_n[GEN ** 3])
+    lo4, hi4 = rsa_split_f128(rsa_n[GEN ** 4])
+    lo5, hi5 = rsa_split_f128(rsa_n[GEN ** 5])
+    lo6, hi6 = rsa_split_f128(rsa_n[GEN ** 6])
+    lo7, hi7 = rsa_split_f128(rsa_n[GEN ** 7])
+    lo8, hi8 = rsa_split_f128(rsa_n[GEN ** 8])
+    lo9, hi9 = rsa_split_f128(rsa_n[GEN ** 9])
+    lo10, hi10 = rsa_split_f128(rsa_n[GEN ** 10])
+    lo11, hi11 = rsa_split_f128(rsa_n[GEN ** 11])
+    lo12, hi12 = rsa_split_f128(rsa_n[GEN ** 12])
+    lo13, hi13 = rsa_split_f128(rsa_n[GEN ** 13])
+    lo14, hi14 = rsa_split_f128(rsa_n[GEN ** 14])
+    lo15, hi15 = rsa_split_f128(rsa_n[GEN ** 15])
+    lo16, hi16 = rsa_split_f128(rsa_n[GEN ** 16])
+    lo17, _ = rsa_split_f128(rsa_n[GEN ** 17])
     leaf = StackBuf(2)
-    n0 = zkp_bswap128(rsa_n[GEN ** 15])
-    n1 = zkp_bswap128(rsa_n[GEN ** 14])
-    n2 = zkp_bswap128(rsa_n[GEN ** 13])
-    n3 = zkp_bswap128(rsa_n[GEN ** 12])
-    n4 = zkp_bswap128(rsa_n[GEN ** 11])
-    n5 = zkp_bswap128(rsa_n[GEN ** 10])
-    n6 = zkp_bswap128(rsa_n[GEN ** 9])
-    n7 = zkp_bswap128(rsa_n[GEN ** 8])
-    n8 = zkp_bswap128(rsa_n[GEN ** 7])
-    n9 = zkp_bswap128(rsa_n[GEN ** 6])
-    n10 = zkp_bswap128(rsa_n[GEN ** 5])
-    n11 = zkp_bswap128(rsa_n[GEN ** 4])
-    n12 = zkp_bswap128(rsa_n[GEN ** 3])
-    n13 = zkp_bswap128(rsa_n[GEN ** 2])
-    n14 = zkp_bswap128(rsa_n[GEN ** 1])
-    n15 = zkp_bswap128(rsa_n[GEN ** 0])
+    n0 = zkp_bswap128((lo16) + 18446744073709551616 * (hi16 + alu_shl(alu_and(lo17, 255), 56)))
+    n1 = zkp_bswap128((alu_and(alu_shr(hi14, 48), 255) + alu_shl(alu_and(lo15, 72057594037927935), 8)) + 18446744073709551616 * (alu_shr(lo15, 56) + alu_shl(hi15, 8)))
+    n2 = zkp_bswap128((alu_and(alu_shr(hi13, 40), 65535) + alu_shl(alu_and(lo14, 281474976710655), 16)) + 18446744073709551616 * (alu_shr(lo14, 48) + alu_shl(alu_and(hi14, 281474976710655), 16)))
+    n3 = zkp_bswap128((alu_and(alu_shr(hi12, 32), 16777215) + alu_shl(alu_and(lo13, 1099511627775), 24)) + 18446744073709551616 * (alu_shr(lo13, 40) + alu_shl(alu_and(hi13, 1099511627775), 24)))
+    n4 = zkp_bswap128((alu_and(alu_shr(hi11, 24), 4294967295) + alu_shl(alu_and(lo12, 4294967295), 32)) + 18446744073709551616 * (alu_shr(lo12, 32) + alu_shl(alu_and(hi12, 4294967295), 32)))
+    n5 = zkp_bswap128((alu_and(alu_shr(hi10, 16), 1099511627775) + alu_shl(alu_and(lo11, 16777215), 40)) + 18446744073709551616 * (alu_shr(lo11, 24) + alu_shl(alu_and(hi11, 16777215), 40)))
+    n6 = zkp_bswap128((alu_and(alu_shr(hi9, 8), 281474976710655) + alu_shl(alu_and(lo10, 65535), 48)) + 18446744073709551616 * (alu_shr(lo10, 16) + alu_shl(alu_and(hi10, 65535), 48)))
+    n7 = zkp_bswap128((hi8 + alu_shl(alu_and(lo9, 255), 56)) + 18446744073709551616 * (alu_shr(lo9, 8) + alu_shl(alu_and(hi9, 255), 56)))
+    n8 = zkp_bswap128((alu_shr(lo7, 56) + alu_shl(hi7, 8)) + 18446744073709551616 * (lo8))
+    n9 = zkp_bswap128((alu_shr(lo6, 48) + alu_shl(alu_and(hi6, 281474976710655), 16)) + 18446744073709551616 * (alu_and(alu_shr(hi6, 48), 255) + alu_shl(alu_and(lo7, 72057594037927935), 8)))
+    n10 = zkp_bswap128((alu_shr(lo5, 40) + alu_shl(alu_and(hi5, 1099511627775), 24)) + 18446744073709551616 * (alu_and(alu_shr(hi5, 40), 65535) + alu_shl(alu_and(lo6, 281474976710655), 16)))
+    n11 = zkp_bswap128((alu_shr(lo4, 32) + alu_shl(alu_and(hi4, 4294967295), 32)) + 18446744073709551616 * (alu_and(alu_shr(hi4, 32), 16777215) + alu_shl(alu_and(lo5, 1099511627775), 24)))
+    n12 = zkp_bswap128((alu_shr(lo3, 24) + alu_shl(alu_and(hi3, 16777215), 40)) + 18446744073709551616 * (alu_and(alu_shr(hi3, 24), 4294967295) + alu_shl(alu_and(lo4, 4294967295), 32)))
+    n13 = zkp_bswap128((alu_shr(lo2, 16) + alu_shl(alu_and(hi2, 65535), 48)) + 18446744073709551616 * (alu_and(alu_shr(hi2, 16), 1099511627775) + alu_shl(alu_and(lo3, 16777215), 40)))
+    n14 = zkp_bswap128((alu_shr(lo1, 8) + alu_shl(alu_and(hi1, 255), 56)) + 18446744073709551616 * (alu_and(alu_shr(hi1, 8), 281474976710655) + alu_shl(alu_and(lo2, 65535), 48)))
+    n15 = zkp_bswap128((lo0) + 18446744073709551616 * (hi0 + alu_shl(alu_and(lo1, 255), 56)))
     keccak_cells([n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15], leaf)
 
     idx_w = StackBuf(1)
@@ -451,38 +464,10 @@ def entry(f0, f1, ptr, len_g, ret_len_g, tag, self0, self1):
     abi_nh[2] = nh[1]
     ecall(addr(abi_nh))
 
-    # 9. Emit secret-keyed encrypted log linked to CredentialNote (Keccak-CTR + MAC).
-    #    Both tag_c and key_c depend on the private viewing secret `zkp_log_sec` so an
-    #    observer testing candidate caller addresses against public tag_c cannot recover key_c.
-    sec = StackBuf(3)
-    hint_witness(sec, "zkp_log_sec")
-    tag_c = StackBuf(2)
-    key_c = StackBuf(2)
-    keccak_cells([DOM_LOG_TAG_0, DOM_LOG_TAG_1, sec[0], sec[1], self0, self1, sec[2]], tag_c)
-    keccak_cells([DOM_LOG_KEY_0, DOM_LOG_KEY_1, sec[0], sec[1], self0, self1, f0, f1], key_c)
-    ks0 = StackBuf(2)
-    ks1 = StackBuf(2)
-    keccak_cells([key_c[0], key_c[1], 0], ks0)
-    keccak_cells([key_c[0], key_c[1], 1], ks1)
-    ct0 = K_POLICY_ID_0 + ks0[0]
-    ct1 = K_POLICY_ID_1 + ks0[1]
-    ct2 = f0 + ks1[0]
-    ct3 = f1 + ks1[1]
-    mac = StackBuf(2)
-    keccak_cells([DOM_LOG_MAC_0, DOM_LOG_MAC_1, key_c[0], key_c[1], ct0, ct1, ct2, ct3], mac)
+    # 9. Emit unconstrained off-circuit `pq-notes` Keccak-CTR+MAC encrypted credential log
+    #    linked to CredentialNote (matching v6 MessageDelivery::onchain_unconstrained()).
     log_buf = StackBuf(12)
-    log_buf[0] = tag_c[0]
-    log_buf[1] = tag_c[1]
-    log_buf[2] = ct0
-    log_buf[3] = ct1
-    log_buf[4] = ct2
-    log_buf[5] = ct3
-    log_buf[6] = mac[0]
-    log_buf[7] = mac[1]
-    log_buf[8] = K_SERVICE_DOMAIN_0
-    log_buf[9] = K_SERVICE_DOMAIN_1
-    log_buf[10] = K_SERVICE_SCOPE_0
-    log_buf[11] = K_SERVICE_SCOPE_1
+    hint_witness(log_buf, "zkp_pq_log")
     abi_log = StackBuf(6)
     abi_log[0] = ECALL_ZKP_EMIT_LOG
     abi_log[1] = addr(log_buf)

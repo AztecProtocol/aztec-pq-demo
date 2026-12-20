@@ -44,12 +44,14 @@ export interface V6ProveRequest {
   token?: TokenParams;
   ethSig?: EthSigParams;
   threads?: number;
+  baseUrl?: string;
 }
 
 export interface V6TamperRequest {
   type: 'tamper';
   requestId: number;
   scenario: ScenarioId;
+  baseUrl?: string;
 }
 
 export type V6WorkerRequest = V6ProveRequest | V6TamperRequest;
@@ -57,6 +59,8 @@ export type V6WorkerRequest = V6ProveRequest | V6TamperRequest;
 export interface V6ProveResult {
   scenario: ScenarioId;
   proveMs: number;
+  chonkProveMs?: number | null;
+  totalWallMs?: number | null;
   verifyMs: number;
   proofBytesLen: number;
   compressedProofBytesLen: number | null;
@@ -102,12 +106,14 @@ export interface PqProveRequest {
   token?: TokenParams;
   ethSig?: EthSigParams;
   threads?: number;
+  baseUrl?: string;
 }
 
 export interface PqTamperRequest {
   type: 'tamper';
   requestId: number;
   scenario: ScenarioId;
+  baseUrl?: string;
 }
 
 export type PqWorkerRequest = PqProveRequest | PqTamperRequest;

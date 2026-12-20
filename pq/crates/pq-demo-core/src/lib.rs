@@ -2,6 +2,7 @@
 //!
 //! Compiles cleanly for both native `x86_64` and `wasm32-unknown-unknown`.
 
+pub mod common;
 pub mod eth_sig;
 pub mod harness;
 pub mod token;

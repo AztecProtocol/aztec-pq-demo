@@ -158,6 +158,7 @@ function aztecRuntimeAssetsPlugin(): Plugin {
 }
 
 export default defineConfig({
+  base: './',
   plugins: [
     react(),
     nodePolyfillShimResolver(),

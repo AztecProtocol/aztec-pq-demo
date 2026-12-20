@@ -38,11 +38,31 @@ import type {
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
 
-const CRS_FILES = [
-  { idbKey: 'g1Data', url: '/crs/bn254_g1.dat', minBytes: 67108864 },
-  { idbKey: 'g2Data', url: '/crs/bn254_g2.dat', minBytes: 128 },
-  { idbKey: 'grumpkinG1DataV2', url: '/crs/grumpkin_g1_v2.flat.dat', minBytes: 4194304 },
+const CRS_G1_PARTS = [
+  'crs/bn254_g1.part0',
+  'crs/bn254_g1.part1',
+  'crs/bn254_g1.part2',
+  'crs/bn254_g1.part3',
 ] as const;
+const CRS_G1_PART_BYTES = 16 * 1024 * 1024;
+const CRS_G1_TOTAL_BYTES = 67108864;
+
+const CRS_FILES = [
+  { idbKey: 'g1Data', label: 'crs/bn254_g1.part0..3', parts: CRS_G1_PARTS, minBytes: CRS_G1_TOTAL_BYTES },
+  { idbKey: 'g2Data', label: 'crs/bn254_g2.dat', relPath: 'crs/bn254_g2.dat', minBytes: 128 },
+  {
+    idbKey: 'grumpkinG1DataV2',
+    label: 'crs/grumpkin_g1_v2.flat.dat',
+    relPath: 'crs/grumpkin_g1_v2.flat.dat',
+    minBytes: 4194304,
+  },
+] as const;
+
+let activeBaseUrl = new URL('../', self.location.href).href;
+
+function resolveAsset(relPath: string): string {
+  return new URL(relPath, activeBaseUrl).href;
+}
 
 interface LoadedFixtures {
   snapshot: V6Snapshot;
@@ -59,6 +79,7 @@ interface LoadedFixtures {
 let crsSeeded = false;
 let fixturesPromise: Promise<LoadedFixtures> | null = null;
 let bbPromise: Promise<{ bb: Barretenberg; threads: number }> | null = null;
+let warmPromise: Promise<void> | null = null;
 const lastTxBuffers = new Map<ScenarioId, Uint8Array>();
 
 function post(msg: V6WorkerMessage): void {
@@ -101,7 +122,7 @@ class OfflineBrowserWallet extends EmbeddedWallet {
     opts: Omit<SendOptions<undefined>, 'wait'> & {
       fee?: SendOptions<undefined>['fee'] & { paymentMethod?: FeePaymentMethod };
     },
-  ): Promise<{ tx: Tx; proveWallMs: number }> {
+  ): Promise<{ tx: Tx; proveTxMs: number; chonkProveMs: number | null; totalWallMs: number }> {
     const tStart = performance.now();
     await this.pxe.sync();
     const feeExecutionPayload = await opts.fee?.paymentMethod?.getExecutionPayload();
@@ -155,13 +176,18 @@ class OfflineBrowserWallet extends EmbeddedWallet {
       opts.from,
       finalFeeOptions,
     );
+    const tProve = performance.now();
     const provenTx = await this.pxe.proveTx(txRequest, {
       scopes: this.scopesFrom(opts.from, opts.additionalScopes ?? [], opts.sendMessagesAs),
       senderForTags: this.senderForTagsFrom(opts.from, opts.sendMessagesAs),
     });
+    const proveTxMs = Math.round(performance.now() - tProve);
+    const rawProving = (provenTx as { stats?: { timings?: { proving?: number } } }).stats?.timings?.proving;
+    const chonkProveMs =
+      typeof rawProving === 'number' && Number.isFinite(rawProving) ? Math.round(rawProving) : null;
     const tx = await provenTx.toTx();
-    const proveWallMs = Math.round(performance.now() - tStart);
-    return { tx, proveWallMs };
+    const totalWallMs = Math.round(performance.now() - tStart);
+    return { tx, proveTxMs, chonkProveMs, totalWallMs };
   }
 }
 
@@ -220,16 +246,43 @@ async function ensureCrsPreseeded(requestId: number, scenario: ScenarioId): Prom
       requestId,
       scenario,
       phase: 'loading_crs',
-      message: `Loading same-origin ${item.url} (${(item.minBytes / (1024 * 1024)).toFixed(1)} MiB) into IndexedDB…`,
+      message: `Loading same-origin ${item.label} (${(item.minBytes / (1024 * 1024)).toFixed(1)} MiB) into IndexedDB…`,
     });
-    const res = await fetch(item.url);
-    if (!res.ok) {
-      throw new Error(`Failed to fetch local CRS ${item.url}: HTTP ${res.status}`);
+    let bytes: Uint8Array;
+    if ('parts' in item) {
+      const partBuffers = await Promise.all(
+        item.parts.map(async (partRel) => {
+          const url = resolveAsset(partRel);
+          const res = await fetch(url);
+          if (!res.ok) {
+            throw new Error(`Failed to fetch local CRS part ${partRel}: HTTP ${res.status}`);
+          }
+          const buf = new Uint8Array(await res.arrayBuffer());
+          if (buf.length !== CRS_G1_PART_BYTES) {
+            throw new Error(
+              `Local CRS part ${partRel} has unexpected size: expected ${CRS_G1_PART_BYTES} bytes, got ${buf.length}`,
+            );
+          }
+          return buf;
+        }),
+      );
+      bytes = new Uint8Array(item.minBytes);
+      let offset = 0;
+      for (const part of partBuffers) {
+        bytes.set(part, offset);
+        offset += part.length;
+      }
+    } else {
+      const url = resolveAsset(item.relPath);
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error(`Failed to fetch local CRS ${item.relPath}: HTTP ${res.status}`);
+      }
+      bytes = new Uint8Array(await res.arrayBuffer());
     }
-    const bytes = new Uint8Array(await res.arrayBuffer());
     if (bytes.length < item.minBytes) {
       throw new Error(
-        `Local CRS ${item.url} is truncated: expected >= ${item.minBytes} bytes, got ${bytes.length}`,
+        `Local CRS ${item.label} is truncated: expected >= ${item.minBytes} bytes, got ${bytes.length}`,
       );
     }
     await idbSet(item.idbKey, bytes);
@@ -264,9 +317,10 @@ async function ensureBarretenberg(requestId: number, scenario: ScenarioId, reque
 }
 
 async function fetchArtifact(relFile: string): Promise<ContractArtifact> {
-  const res = await fetch(`/fixtures/${relFile}`);
+  const relPath = `fixtures/${relFile}`;
+  const res = await fetch(resolveAsset(relPath));
   if (!res.ok) {
-    throw new Error(`Failed to fetch local artifact /fixtures/${relFile}: HTTP ${res.status}`);
+    throw new Error(`Failed to fetch local artifact ${relPath}: HTTP ${res.status}`);
   }
   const raw = (await res.json()) as NoirCompiledContract;
   return loadContractArtifact(raw);
@@ -282,9 +336,9 @@ async function ensureFixtures(requestId: number, scenario: ScenarioId): Promise<
         phase: 'loading_fixtures',
         message: 'Loading offline v6-snapshot.json & compiled contract artifacts…',
       });
-      const snapRes = await fetch('/fixtures/v6-snapshot.json');
+      const snapRes = await fetch(resolveAsset('fixtures/v6-snapshot.json'));
       if (!snapRes.ok) {
-        throw new Error(`Failed to fetch /fixtures/v6-snapshot.json: HTTP ${snapRes.status}`);
+        throw new Error(`Failed to fetch fixtures/v6-snapshot.json: HTTP ${snapRes.status}`);
       }
       const snapshot = deserializeSnapshot(await snapRes.text());
       const demo = snapshot.demo as SnapshotDemoMetadata | undefined;
@@ -340,6 +394,23 @@ async function verifyTxChonkProof(
   }
 }
 
+async function ensureProtocolArtifactsWarmed(): Promise<void> {
+  if (!warmPromise) {
+    warmPromise = (async () => {
+      const provider = new LazyArtifactProvider();
+      await Promise.allSettled([
+        provider.getCircuitVkByName('HidingKernelToRollup'),
+        provider.getCircuitVkByName('HidingKernelToPublic'),
+        provider.getClientCircuitArtifactByName('HidingKernelToRollup'),
+        provider.getClientCircuitArtifactByName('HidingKernelToPublic'),
+        provider.getClientCircuitArtifactByName('PrivateKernelInitArtifact'),
+        provider.getClientCircuitArtifactByName('PrivateKernelInnerArtifact'),
+      ]);
+    })();
+  }
+  return warmPromise;
+}
+
 async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Promise<void> {
   const { requestId, scenario } = msg;
   let wallet: OfflineBrowserWallet | undefined;
@@ -348,6 +419,7 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
     const [{ bb, threads }, fixtures] = await Promise.all([
       ensureBarretenberg(requestId, scenario, msg.threads),
       ensureFixtures(requestId, scenario),
+      ensureProtocolArtifactsWarmed(),
     ]);
 
     const { snapshot, demo, artifacts } = fixtures;
@@ -483,7 +555,7 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
     });
 
     const paymentMethod = new SponsoredFeePaymentMethod(fpcInstance.address);
-    const { tx, proveWallMs } = await wallet.proveOnly(payload, {
+    const { tx, proveTxMs, chonkProveMs, totalWallMs } = await wallet.proveOnly(payload, {
       from: alice,
       fee: { paymentMethod },
     });
@@ -518,7 +590,9 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       requestId,
       result: {
         scenario,
-        proveMs: proveWallMs,
+        proveMs: proveTxMs,
+        chonkProveMs,
+        totalWallMs,
         verifyMs: verifyRes.verifyMs,
         proofBytesLen: tx.chonkProof.toBuffer().length,
         compressedProofBytesLen: tx.chonkProof.compressedProof?.length ?? null,
@@ -613,6 +687,9 @@ async function handleTamper(msg: Extract<V6WorkerRequest, { type: 'tamper' }>): 
 
 ctx.onmessage = (ev: MessageEvent<V6WorkerRequest>) => {
   const msg = ev.data;
+  if (msg.baseUrl) {
+    activeBaseUrl = msg.baseUrl;
+  }
   if (msg.type === 'prove') {
     void handleProve(msg);
   } else if (msg.type === 'tamper') {

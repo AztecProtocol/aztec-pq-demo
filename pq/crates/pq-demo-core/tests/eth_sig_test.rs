@@ -97,7 +97,7 @@ fn eth_sig_claim_negative_vectors_all_rejected() {
     bad_r.sig_r = rs[..32].try_into().unwrap();
     bad_r.sig_s = rs[32..64].try_into().unwrap();
     let e_r = build_eth_sig_claim_tx(&bad_r).expect_err("flipped r must fail");
-    assert!(e_r.contains("Ring-1 execution failed"), "unexpected bad_r error: {e_r}");
+    assert!(e_r.contains("Ring-1 execute failed"), "unexpected bad_r error: {e_r}");
     eprintln!("  [OK] bad_r rejected: {e_r}");
 
     // 2. Flipped s
@@ -106,7 +106,7 @@ fn eth_sig_claim_negative_vectors_all_rejected() {
     bad_s.sig_r = rs[..32].try_into().unwrap();
     bad_s.sig_s = rs[32..64].try_into().unwrap();
     let e_s = build_eth_sig_claim_tx(&bad_s).expect_err("flipped s must fail");
-    assert!(e_s.contains("Ring-1 execution failed"), "unexpected bad_s error: {e_s}");
+    assert!(e_s.contains("Ring-1 execute failed"), "unexpected bad_s error: {e_s}");
     eprintln!("  [OK] bad_s rejected: {e_s}");
 
     // 3. High-S signature
@@ -115,35 +115,35 @@ fn eth_sig_claim_negative_vectors_all_rejected() {
     high_s.sig_r = rs[..32].try_into().unwrap();
     high_s.sig_s = rs[32..64].try_into().unwrap();
     let e_hs = build_eth_sig_claim_tx(&high_s).expect_err("high-S sig must fail");
-    assert!(e_hs.contains("Ring-1 execution failed"), "unexpected high_s error: {e_hs}");
+    assert!(e_hs.contains("Ring-1 execute failed"), "unexpected high_s error: {e_hs}");
     eprintln!("  [OK] high_s rejected: {e_hs}");
 
     // 4. Off-curve Q
     let mut off_curve = base.clone();
     off_curve.pub_y = parse_hex_fixed::<32>(neg["off_curve_pub_y_hex"].as_str().unwrap()).unwrap();
     let e_oc = build_eth_sig_claim_tx(&off_curve).expect_err("off-curve Q must fail");
-    assert!(e_oc.contains("Ring-1 execution failed"), "unexpected off_curve error: {e_oc}");
+    assert!(e_oc.contains("Ring-1 execute failed"), "unexpected off_curve error: {e_oc}");
     eprintln!("  [OK] off_curve rejected: {e_oc}");
 
     // 5. Wrong expected_eth_address
     let mut wrong_addr = base.clone();
     wrong_addr.expected_eth_address = parse_hex_fixed::<20>(neg["wrong_eth_address_hex"].as_str().unwrap()).unwrap();
     let e_wa = build_eth_sig_claim_tx(&wrong_addr).expect_err("wrong expected_eth_address must fail");
-    assert!(e_wa.contains("Ring-1 execution failed"), "unexpected wrong_addr error: {e_wa}");
+    assert!(e_wa.contains("Ring-1 execute failed"), "unexpected wrong_addr error: {e_wa}");
     eprintln!("  [OK] wrong_addr rejected: {e_wa}");
 
     // 6. Tampered message byte
     let mut bad_msg = base.clone();
     bad_msg.message = neg["tampered_message"].as_str().unwrap().as_bytes().to_vec();
     let e_bm = build_eth_sig_claim_tx(&bad_msg).expect_err("tampered message must fail");
-    assert!(e_bm.contains("Ring-1 execution failed"), "unexpected bad_msg error: {e_bm}");
+    assert!(e_bm.contains("Ring-1 execute failed"), "unexpected bad_msg error: {e_bm}");
     eprintln!("  [OK] bad_msg rejected: {e_bm}");
 
     // 7. Flipped leanSPHINCS signature bit
     let mut bad_sphincs = base.clone();
     bad_sphincs.flip_sphincs_sig_bit = true;
     let e_sp = build_eth_sig_claim_tx(&bad_sphincs).expect_err("flipped leanSPHINCS sig bit must fail");
-    assert!(e_sp.contains("Ring-1 execution failed"), "unexpected bad_sphincs error: {e_sp}");
+    assert!(e_sp.contains("Ring-1 execute failed"), "unexpected bad_sphincs error: {e_sp}");
     eprintln!("  [OK] bad_sphincs rejected: {e_sp}");
 
     // Also print which function in eth_sig_claim / acct_signed corresponds to each PC.

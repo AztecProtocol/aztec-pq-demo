@@ -44,21 +44,21 @@ const SCENARIO_META: Record<
 > = {
   token: {
     title: '1. Private Token Transfer',
-    tabSub: 'Token::transfer vs tok_xfer',
+    tabSub: 'Token::transfer vs token_transfer',
     v6Arch: 'SchnorrAccount + SponsoredFPC + Token::transfer (§8.10 non-revealing delivery, 0 handshakes)',
-    pqArch: 'leanSPHINCS (SLH-DSA-Keccak256-128s) + fpc_pay + tok_xfer + hs_val (0 mulmod)',
+    pqArch: 'leanSPHINCS + SponsoredFPC + PrivateToken::transfer (unconstrained pq-notes, 0 mulmod)',
   },
   eth_sig: {
     title: '2. Ethereum Signature Claim',
     tabSub: 'EIP-191 + secp256k1',
-    v6Arch: 'SchnorrAccount + EthSigClaim (in-circuit Keccak256 + ecdsa_secp256k1 + ClaimNote)',
-    pqArch: 'leanSPHINCS + fpc_pay + EthSigClaim (Keccak + secp256k1 via mulmod256 + ClaimNote)',
+    v6Arch: 'SchnorrAccount + SponsoredFPC + EthSigClaim (in-circuit Keccak256 + ecdsa_secp256k1 + ClaimNote)',
+    pqArch: 'leanSPHINCS + SponsoredFPC + EthSigClaim (GLV secp256k1 + fused 2R+P + unconstrained pq-notes)',
   },
   zkpassport: {
     title: '3. zkPassport Verification',
-    tabSub: 'UltraHonk vs ICAO-9303 PQ',
-    v6Arch: 'Recursive BN254 UltraHonk (zkpassport_aztec_verifier v0.2.0-beta.8, outer_count_5_age.json, dev_mode=false)',
-    pqArch: 'Direct 100% PQ ICAO-9303 (SHA-256 + RSA-2048 PKCS#1 v1.5 + depth-16 Keccak CSCA Merkle + anchor-bound date)',
+    tabSub: 'Recursive UltraHonk vs Direct PQ ICAO-9303',
+    v6Arch: 'Recursively verifies pre-computed outer_count_5_age.json UltraHonk proof (zkpassport_aztec_verifier v0.2.0-beta.8, dev_mode=false)',
+    pqArch: 'Direct 100% PQ ICAO-9303 (SHA-256 + O(n) poly RSA-2048 + depth-16 CSCA Merkle + anchor-bound date + unconstrained pq-notes)',
   },
 };
 
@@ -129,6 +129,7 @@ export default function App() {
 
   const coi = typeof window !== 'undefined' ? Boolean(window.crossOriginIsolated) : false;
   const hwThreads = typeof navigator !== 'undefined' ? Math.max(2, Math.min(navigator.hardwareConcurrency || 4, 8)) : 4;
+  const appBaseUrl = typeof window !== 'undefined' ? new URL('./', window.location.href).href : '/';
 
   const v6WorkerRef = useRef<Worker | null>(null);
   const pqWorkerRef = useRef<Worker | null>(null);
@@ -313,10 +314,11 @@ export default function App() {
           token: scenario === 'token' ? { amount: tokenAmount, recipientSeed: tokenSeed } : undefined,
           ethSig: scenario === 'eth_sig' ? ethDerived.data ?? undefined : undefined,
           threads: hwThreads,
+          baseUrl: appBaseUrl,
         });
       });
     },
-    [ensureV6Worker, ethDerived, hwThreads, tokenAmount, tokenSeed],
+    [appBaseUrl, ensureV6Worker, ethDerived, hwThreads, tokenAmount, tokenSeed],
   );
 
   const runProvePq = useCallback(
@@ -345,10 +347,11 @@ export default function App() {
           token: scenario === 'token' ? { amount: tokenAmount, recipientSeed: tokenSeed } : undefined,
           ethSig: scenario === 'eth_sig' ? ethDerived.data ?? undefined : undefined,
           threads: hwThreads,
+          baseUrl: appBaseUrl,
         });
       });
     },
-    [ensurePqWorker, ethDerived, hwThreads, pqZk, tokenAmount, tokenSeed],
+    [appBaseUrl, ensurePqWorker, ethDerived, hwThreads, pqZk, tokenAmount, tokenSeed],
   );
 
   const runProveBoth = useCallback(async () => {
@@ -365,18 +368,18 @@ export default function App() {
     (scenario: ScenarioId) => {
       const worker = ensureV6Worker();
       const requestId = nextReqIdRef.current++;
-      worker.postMessage({ type: 'tamper', requestId, scenario });
+      worker.postMessage({ type: 'tamper', requestId, scenario, baseUrl: appBaseUrl });
     },
-    [ensureV6Worker],
+    [appBaseUrl, ensureV6Worker],
   );
 
   const runTamperPq = useCallback(
     (scenario: ScenarioId) => {
       const worker = ensurePqWorker();
       const requestId = nextReqIdRef.current++;
-      worker.postMessage({ type: 'tamper', requestId, scenario });
+      worker.postMessage({ type: 'tamper', requestId, scenario, baseUrl: appBaseUrl });
     },
-    [ensurePqWorker],
+    [appBaseUrl, ensurePqWorker],
   );
 
   const meta = SCENARIO_META[activeTab];
@@ -635,7 +638,25 @@ export default function App() {
                   <tbody>
                     <tr>
                       <th>Prove Time</th>
-                      <td data-testid="v6-prove-ms">{fmtMs(curV6.result.proveMs)}</td>
+                      <td data-testid="v6-prove-ms">
+                        {fmtMs(curV6.result.proveMs)}
+                        {curV6.result.chonkProveMs != null || curV6.result.totalWallMs != null ? (
+                          <span style={{ opacity: 0.72, fontSize: '0.85em', marginLeft: 6 }}>
+                            (
+                            {[
+                              curV6.result.chonkProveMs != null
+                                ? `Chonk: ${Math.round(curV6.result.chonkProveMs)} ms`
+                                : null,
+                              curV6.result.totalWallMs != null
+                                ? `total w/ sync+sim: ${Math.round(curV6.result.totalWallMs)} ms`
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(', ')}
+                            )
+                          </span>
+                        ) : null}
+                      </td>
                     </tr>
                     <tr>
                       <th>Verify Time</th>

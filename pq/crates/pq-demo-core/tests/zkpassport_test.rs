@@ -2,8 +2,8 @@
 
 use pq_demo_core::zkpassport::{
     PY_RSA2048, PY_SHA256, PY_ZKPASSPORT_CLAIM, ZKP_INTEGERS_PRELUDE, ZkPassportClaimInput,
-    assemble_zkdsl, execute_zkpassport, prove_and_verify_zkpassport, sha256_host,
-    zkpassport_claim_unit,
+    assemble_zkdsl, execute_zkpassport, prove_and_verify_zkpassport, rsa_poly_witness_from_be,
+    sha256_host, zkpassport_claim_unit,
 };
 use primitives::field::F128;
 use verifier::proto;
@@ -77,11 +77,11 @@ def main():
 fn rsa2048_dsl_standalone_verifies_valid_and_rejects_bad() {
     let entry_src = r#"
 def main():
-    n = HeapBuf(16)
-    sig = HeapBuf(16)
+    n = HeapBuf(18)
+    sig = HeapBuf(18)
     dw = HeapBuf(8)
-    hint_witness(n[0:16], "rsa_n")
-    hint_witness(sig[0:16], "rsa_sig")
+    hint_witness(n[0:18], "rsa_n")
+    hint_witness(sig[0:18], "rsa_sig")
     hint_witness(dw[0:8], "digest_words")
     rsa_verify_pkcs1_sha256(sig, n, dw)
     return
@@ -96,123 +96,55 @@ def main():
     let v = &vars.valid;
     let digest = sha256_host(&v.signed_attrs);
 
-    let be256_to_cells = |b: &[u8]| -> Vec<F128> {
-        (0..16)
-            .map(|i| {
-                let l = u128::from_be_bytes(b[256 - 16 * (i + 1)..256 - 16 * i].try_into().unwrap());
-                F128::new(l as u64, (l >> 64) as u64)
-            })
-            .collect()
-    };
-    let to_u2048 = |b: &[u8]| -> [u128; 16] {
-        std::array::from_fn(|i| u128::from_be_bytes(b[256 - 16 * (i + 1)..256 - 16 * i].try_into().unwrap()))
-    };
-    let mul_div_mod = |a: &[u128; 16], b: &[u128; 16], n: &[u128; 16]| -> ([u128; 16], [u128; 16]) {
-        let to64 = |x: &[u128; 16]| {
-            let mut o = [0u64; 32];
-            for i in 0..16 {
-                o[2 * i] = x[i] as u64;
-                o[2 * i + 1] = (x[i] >> 64) as u64;
-            }
-            o
-        };
-        let from64 = |x: &[u64; 32]| {
-            let mut o = [0u128; 16];
-            for i in 0..16 {
-                o[i] = u128::from(x[2 * i]) | (u128::from(x[2 * i + 1]) << 64);
-            }
-            o
-        };
-        let (au, bu, nu) = (to64(a), to64(b), to64(n));
-        let mut prod = [0u64; 64];
-        for i in 0..32 {
-            let mut carry = 0u128;
-            for j in 0..32 {
-                let cur = u128::from(prod[i + j]) + u128::from(au[i]) * u128::from(bu[j]) + carry;
-                prod[i + j] = cur as u64;
-                carry = cur >> 64;
-            }
-            let mut k = i + 32;
-            while carry > 0 && k < 64 {
-                let cur = u128::from(prod[k]) + carry;
-                prod[k] = cur as u64;
-                carry = cur >> 64;
-                k += 1;
-            }
-        }
-        let mut rem = [0u64; 33];
-        let mut quo = [0u64; 64];
-        let ge = |r: &[u64; 33], d: &[u64; 32]| {
-            if r[32] != 0 {
-                return true;
-            }
-            for i in (0..32).rev() {
-                if r[i] != d[i] {
-                    return r[i] > d[i];
-                }
-            }
-            true
-        };
-        for bi in (0..4096).rev() {
-            let mut carry = (prod[bi / 64] >> (bi % 64)) & 1;
-            for w in rem.iter_mut() {
-                let nc = *w >> 63;
-                *w = (*w << 1) | carry;
-                carry = nc;
-            }
-            if ge(&rem, &nu) {
-                let mut br = 0u64;
-                for i in 0..32 {
-                    let (d1, b1) = rem[i].overflowing_sub(nu[i]);
-                    let (d2, b2) = d1.overflowing_sub(br);
-                    rem[i] = d2;
-                    br = u64::from(b1 || b2);
-                }
-                rem[32] = rem[32].wrapping_sub(br);
-                quo[bi / 64] |= 1u64 << (bi % 64);
-            }
-        }
-        let (mut q32, mut r32) = ([0u64; 32], [0u64; 32]);
-        q32.copy_from_slice(&quo[..32]);
-        r32.copy_from_slice(&rem[..32]);
-        (from64(&q32), from64(&r32))
-    };
-
     let build_wit = |n_be: &[u8], sig_be: &[u8], dg: &[u8; 32]| {
-        let n_u = to_u2048(n_be);
-        let s_u = to_u2048(sig_be);
-        let mut qs = Vec::new();
-        let mut rs = Vec::new();
-        let mut cur = s_u;
-        for _ in 0..16 {
-            let (q, r) = mul_div_mod(&cur, &cur, &n_u);
-            qs.push(q.iter().map(|&l| F128::new(l as u64, (l >> 64) as u64)).collect::<Vec<_>>());
-            rs.push(r.iter().map(|&l| F128::new(l as u64, (l >> 64) as u64)).collect::<Vec<_>>());
-            cur = r;
-        }
-        let (q, r) = mul_div_mod(&cur, &s_u, &n_u);
-        qs.push(q.iter().map(|&l| F128::new(l as u64, (l >> 64) as u64)).collect::<Vec<_>>());
-        rs.push(r.iter().map(|&l| F128::new(l as u64, (l >> 64) as u64)).collect::<Vec<_>>());
+        let (n_cells, sig_cells, qs, rs, us) =
+            rsa_poly_witness_from_be(n_be, sig_be).expect("rsa poly witness");
         let dw_cells: Vec<F128> = (0..8)
             .map(|i| F128::new(u64::from(u32::from_be_bytes(dg[4 * i..4 * i + 4].try_into().unwrap())), 0))
             .collect();
         vec![
-            ("rsa_n".into(), vec![be256_to_cells(n_be)]),
-            ("rsa_sig".into(), vec![be256_to_cells(sig_be)]),
+            ("rsa_n".into(), vec![n_cells]),
+            ("rsa_sig".into(), vec![sig_cells]),
             ("digest_words".into(), vec![dw_cells]),
-            ("rsa_q".into(), qs),
-            ("rsa_r".into(), rs),
+            ("rsa_q".into(), vec![qs]),
+            ("rsa_r".into(), vec![rs]),
+            ("rsa_u".into(), vec![us]),
         ]
     };
 
     // 1. Valid signature succeeds.
+    let valid_wit = build_wit(&v.rsa_n_be, &v.rsa_sig_be, &digest);
     let exec = experimental_lean_vm_core::cpu::execute(
         &prog,
-        &build_wit(&v.rsa_n_be, &v.rsa_sig_be, &digest),
+        &valid_wit,
         [F128::ZERO, F128::ZERO],
     )
     .unwrap_or_else(|e| panic!("standalone RSA-2048 valid failed: {e:?}"));
-    eprintln!("standalone RSA-2048 OK: cycles={} mem_used={}", exec.cycles, exec.mem_used);
+    eprintln!("standalone RSA-2048 (O(n) poly) OK: cycles={} mem_used={}", exec.cycles, exec.mem_used);
+
+    // 1b. Forged carry (1-bit flip in rsa_u) MUST fail.
+    let mut bad_carry_wit = valid_wit.clone();
+    if let Some((_, rows)) = bad_carry_wit.iter_mut().find(|(k, _)| k == "rsa_u") {
+        let [lo, hi] = rows[0][0].to_limbs();
+        rows[0][0] = F128::new(lo ^ 1, hi);
+    }
+    assert!(
+        experimental_lean_vm_core::cpu::execute(&prog, &bad_carry_wit, [F128::ZERO, F128::ZERO]).is_err(),
+        "forged RSA carry unexpectedly succeeded"
+    );
+    eprintln!("standalone RSA-2048 forged carry REJECTED");
+
+    // 1c. Forged quotient (1-bit flip in rsa_q) MUST fail.
+    let mut bad_q_wit = valid_wit.clone();
+    if let Some((_, rows)) = bad_q_wit.iter_mut().find(|(k, _)| k == "rsa_q") {
+        let [lo, hi] = rows[0][0].to_limbs();
+        rows[0][0] = F128::new(lo ^ 1, hi);
+    }
+    assert!(
+        experimental_lean_vm_core::cpu::execute(&prog, &bad_q_wit, [F128::ZERO, F128::ZERO]).is_err(),
+        "forged RSA quotient unexpectedly succeeded"
+    );
+    eprintln!("standalone RSA-2048 forged quotient REJECTED");
 
     // 2. Invalid RSA signature (1-bit flip) MUST fail.
     let res = experimental_lean_vm_core::cpu::execute(
@@ -397,7 +329,7 @@ fn zkpassport_valid_prove_and_verify_zk_and_plain() {
         assert!(m.alu_rows > 0, "expected nonzero ALU rows for SHA-256 + RSA + MRZ");
         assert!(!m.nullifiers.is_empty());
         assert!(!m.note_hashes.is_empty());
-        assert!(m.logs_count >= 2);
+        assert!(m.logs_count >= 1);
         eprintln!(
             "ZKPASSPORT zk={zk}: prove_ms={:.1} verify_ms={:.1} proof_bytes={} cycles={} mem_used={} log_memory={} stack_log={} keccak_rows={} alu_rows={} mulmod_rows={} nullifiers={} note_hashes={} logs={}",
             m.prove_ms,

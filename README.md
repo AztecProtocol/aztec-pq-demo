@@ -1,11 +1,13 @@
 # Aztec Mainnet v6.1.0 vs. Post-Quantum zkVM — Offline Proving Demo
 
+**Live site:** https://zac-williamson.github.io/aztec-pq-demo/
+
 100% offline, client-side Web Worker comparison between:
 
 - **Aztec Mainnet v6.1.0** — ClientIVC / Chonk folding (`@aztec-labs/pxe` + `@aztec-foundation/bb.js` 6.1.0 multithreaded WASM, BN254/Grumpkin, Poseidon2) with full `SponsoredFPC` fee payment
-- **Post-Quantum Aztec (`aztec-zkvm`)** — Binary-field WHIR zkVM with fixed Ring-0 Private Kernel (`KERNEL_VK` `36c25f798749…c4e213ced1`) and demand-paged Ring-1 contracts (`zkdsl`, `leanSPHINCS` / `SLH-DSA-Keccak256-128s`, `AES-256-CBC`, `Keccak-256`, `u64` ALU GKR, `mulmod256`)
+- **Post-Quantum Aztec (`aztec-zkvm`)** — Binary-field WHIR zkVM with fixed Ring-0 Private Kernel (`KERNEL_VK` `36c25f798749…c4e213ced1`) and demand-paged Ring-1 contracts (`zkdsl`, `leanSPHINCS` / `SLH-DSA-Keccak256-128s`, `Keccak-256`, `u64` ALU GKR, `mulmod256`, unconstrained `pq-notes` Keccak-CTR+MAC logs)
 
-Every transaction produced on both sides is a **complete, network-valid client transaction** (real account authentication, real fee abstraction, real state/Merkle proofs, real nullifiers, real private notes, real encrypted logs). All three v6 transactions were validated against a real Aztec v6.1.0 node via `isValidTx(tx, { isSimulation: false }) === 'valid'` during snapshot generation. Zero Aztec node, testnet, L1 RPC, or external CRS download occurs at runtime.
+Every transaction produced on both sides is a **complete, network-valid client transaction** (real account authentication, real `SponsoredFPC` fee abstraction, real state/Merkle proofs, real nullifiers, real private notes, real encrypted logs). All three v6 transactions were validated against a real Aztec v6.1.0 node via `isValidTx(tx, { isSimulation: false }) === 'valid'` during snapshot generation. Zero Aztec node, testnet, L1 RPC, or external CRS download occurs at runtime.
 
 Full parity specification: [SPEC.md](./SPEC.md).
 
@@ -15,32 +17,43 @@ Full parity specification: [SPEC.md](./SPEC.md).
 
 | Scenario | Aztec Mainnet v6.1.0 (`HidingKernelToRollup`) | Post-Quantum `aztec-zkvm` (Ring-0 `KERNEL_VK`) |
 |---|---|---|
-| **1. Private Token Transfer** | `SchnorrInitializerlessAccount` + `SponsoredFPC` + canonical `Token::transfer` (`Token.json`). Height-42 note membership proof, `u128` balance conservation, recipient + change notes, §8.10 non-revealing delivery (`arbitrary-secret` + self `address-derived`, `0` handshakes). | `acct_signed` (`leansphincs`) + `fpc_pay` + `tok_xfer` + `hs_val` ([`token.rs`](./pq/crates/pq-demo-core/src/token.rs)). Full 128-bit balance conservation, height-42 note Merkle proof, non-revealing offchain-agreed secret route, AES-256-CBC encrypted logs, **`0` `mulmod` rows**. |
-| **2. Ethereum Signature Claim** | `SchnorrInitializerlessAccount` + `SponsoredFPC` + [`EthSigClaim`](./v6/contracts/eth_sig_claim/eth_sig_claim_contract/src) (`EthSigClaim.json`). In-circuit `keccak256` EIP-191 digest, `std::ecdsa_secp256k1::verify_signature` (low-S), address recovery, uniqueness nullifier, private `ClaimNote`. | `acct_signed` + `fpc_pay` + [`eth_sig_claim.py`](./pq/crates/pq-demo-core/src/dsl/eth_sig_claim.py) ([`eth_sig.rs`](./pq/crates/pq-demo-core/src/eth_sig.rs)). Native `keccak`, complete affine secp256k1 low-S ECDSA (256-bit Shamir's trick) via `mulmod256`, address recovery, uniqueness nullifier, `ClaimNote`. |
-| **3. zkPassport Verification** | `SchnorrInitializerlessAccount` + `SponsoredFPC` + [`ZKPassportCredentials`](./v6/contracts/zkpassport_credentials/zkpassport_credentials_contract/src) (`ZKPassportCredentials.json`) + `ZKPassportRegistry` (`ZKPassportRegistry.json`). Recursive BN254 UltraHonk verification via `zkpassport_aztec_verifier` `v0.2.0-beta.8` (`outer_count_5_age.json`, `dev_mode=false`, bound user address, uniqueness nullifier, `CredentialNote`). | `acct_signed` + `fpc_pay` + [`zkpassport_claim.py`](./pq/crates/pq-demo-core/src/dsl/zkpassport_claim.py) ([`zkpassport.rs`](./pq/crates/pq-demo-core/src/zkpassport.rs), [`sha256.py`](./pq/crates/pq-demo-core/src/dsl/sha256.py), [`rsa2048.py`](./pq/crates/pq-demo-core/src/dsl/rsa2048.py)). Direct 100% PQ ICAO-9303: SHA-256 chain + RSA-2048 PKCS#1 v1.5 (`e = 65537`: 16 squarings + 1 multiply) + depth-16 Keccak CSCA Merkle proof + pinned root/policy/domain/scope/`MIN_AGE=18` + anchor-timestamp-bound `ref_date`. |
+| **1. Private Token Transfer** | `SchnorrInitializerlessAccount` + `SponsoredFPC` + canonical `Token::transfer` (`Token.json`). Height-42 note membership proof, `u128` balance conservation, recipient + change notes, §8.10 non-revealing delivery (`arbitrary-secret` + self `address-derived`, `0` handshakes). | `acct_signed` (`leansphincs`) + `sponsored_fpc` + [`token_transfer.py`](./pq/crates/pq-demo-core/src/dsl/token_transfer.py) ([`token.rs`](./pq/crates/pq-demo-core/src/token.rs)). Full height-42 note Merkle proof, `alu_addc` balance conservation, spend nullifier, 2 output notes, 2 unconstrained `pq-notes` Keccak-CTR+MAC logs, **`0` `mulmod` rows**. |
+| **2. Ethereum Signature Claim** | `SchnorrInitializerlessAccount` + `SponsoredFPC` + [`EthSigClaim`](./v6/contracts/eth_sig_claim/eth_sig_claim_contract/src) (`EthSigClaim.json`). In-circuit `keccak256` EIP-191 digest, `std::ecdsa_secp256k1::verify_signature` (low-S), address recovery, uniqueness nullifier, private `ClaimNote`. | `acct_signed` + `sponsored_fpc` + [`eth_sig_claim.py`](./pq/crates/pq-demo-core/src/dsl/eth_sig_claim.py) ([`eth_sig.rs`](./pq/crates/pq-demo-core/src/eth_sig.rs)). Native `keccak`, secp256k1 GLV 4-scalar 128-bit Shamir's trick + 16-entry `HeapBuf` LUT + fused `2R+P` via `mulmod256`, low-S check, address recovery, uniqueness nullifier, `ClaimNote`, unconstrained `pq-notes` log. |
+| **3. zkPassport Verification** | `SchnorrInitializerlessAccount` + `SponsoredFPC` + [`ZKPassportCredentials`](./v6/contracts/zkpassport_credentials/zkpassport_credentials_contract/src) (`ZKPassportCredentials.json`) + `ZKPassportRegistry` (`ZKPassportRegistry.json`). Recursively verifies a pre-computed `outer_count_5_age.json` UltraHonk proof (`zkpassport_aztec_verifier` `v0.2.0-beta.8`, `dev_mode=false`, bound user address, uniqueness nullifier, `CredentialNote`). | `acct_signed` + `sponsored_fpc` + [`zkpassport_claim.py`](./pq/crates/pq-demo-core/src/dsl/zkpassport_claim.py) ([`zkpassport.rs`](./pq/crates/pq-demo-core/src/zkpassport.rs), [`sha256.py`](./pq/crates/pq-demo-core/src/dsl/sha256.py), [`rsa2048.py`](./pq/crates/pq-demo-core/src/dsl/rsa2048.py)). Direct 100% PQ ICAO-9303: 3× SHA-256 chain + $O(n)$ Fiat-Shamir polynomial RSA-2048 PKCS#1 v1.5 mod `p = 2^256 - 189` (18×120-bit LE limbs, 1,309 mulmods) + depth-16 Keccak CSCA Merkle proof + pinned root/policy/domain/scope/`MIN_AGE=18` + anchor-timestamp-bound `ref_date` + unconstrained `pq-notes` log. |
 
 Shared deterministic test vectors: [`fixtures/crypto-vectors/vectors.json`](./fixtures/crypto-vectors/vectors.json) (generated by [`fixtures/crypto-vectors/generate.py`](./fixtures/crypto-vectors/generate.py)).
 
 ---
 
-## Measured Headless Chromium Benchmarks
+## Measured Headless Chromium Benchmarks (8-thread WASM)
 
 Measured via `node web/tests/e2e-zero-network.mjs` against `vite preview` (`dist/`) in headless Chromium.
 
 - **Environment:** `crossOriginIsolated: true`, `Threads: 8 (hw=188)` (capped at 8 threads in workers)
 - **Network & integrity audit:** `blockedExternal: []`, `failed404s: []`, `consoleErrors: []`, `pageErrors: []`
 - **All 3 v6 transactions:** `feePayer = SponsoredFPC (0x2d6d5de4c3…569492c761)`, validated against real Aztec v6.1.0 node `isValidTx(tx, { isSimulation: false }) === 'valid'`
+- **v6 timing note:** `Prove Time` measures `pxe.proveTx(...)` strictly after `LazyArtifactProvider` warm-up; parentheses show pure Chonk folding time and total wall time including `sync + sim`.
 - **Verdict:** `PASS` (7/7 proofs verified, 7/7 tamper checks rejected)
 
 | Scenario | Side | Mode | Prove Time | Verify Time | Proof Size | WASM Heap | Gates / Cycles | Keccak / ALU / MulMod | Effects (Null / Note / Log) | Tamper |
 |---|---|---|---:|---:|---:|---:|---|---|---:|---|
-| 1. Private Token Transfer | v6.1.0 | Chonk ZK: ON | `10.48 s` | `133.9 ms` | `62.0 KiB` | `261.81 MiB` | `227,899` (`6` circuits) | — | `3 / 2 / 3` | `REJECTED` |
-| 1. Private Token Transfer | PQ zkVM | ZK ON | `4.55 s` | `72.7 ms` | `377.7 KiB` | `480.00 MiB` | `288,719` (`log₂=19`) | `2,534 / 8,419 / 0` | `5 / 3 / 3` | `REJECTED` |
-| 1. Private Token Transfer | PQ zkVM | ZK OFF | `2.05 s` | `30.1 ms` | `314.1 KiB` | `480.00 MiB` | `288,719` (`log₂=19`) | `2,534 / 8,419 / 0` | `5 / 3 / 3` | `REJECTED` |
-| 2. Ethereum Signature Claim | v6.1.0 | Chonk ZK: ON | `8.92 s` | `108.9 ms` | `62.0 KiB` | `263.06 MiB` | `295,576` (`6` circuits) | — | `2 / 1 / 1` | `REJECTED` |
-| 2. Ethereum Signature Claim | PQ zkVM | ZK ON | `8.68 s` | `140.6 ms` | `464.5 KiB` | `810.13 MiB` | `619,330` (`log₂=20`) | `2,460 / 25,960 / 1,633` | `3 / 2 / 2` | `REJECTED` |
-| 3. zkPassport Verification | v6.1.0 | Chonk ZK: ON | `11.02 s` | `138.6 ms` | `62.0 KiB` | `263.38 MiB` | `276,614` (`7` circuits) | — | `2 / 1 / 1` | `REJECTED` |
-| 3. zkPassport Verification | PQ zkVM | ZK ON | `22.45 s` | `263.5 ms` | `484.9 KiB` | `1,270.56 MiB` | `1,489,455` (`log₂=21`) | `2,381 / 113,841 / 6,784` | `3 / 2 / 2` | `REJECTED` |
+| 1. Private Token Transfer | v6.1.0 | Chonk ZK: ON | `10.48 s` (`8.77 s` Chonk) | `121.9 ms` | `62.0 KiB` | `262.13 MiB` | `227,899` (`6` circuits) | — | `3 / 2 / 3` | `REJECTED` |
+| 1. Private Token Transfer | PQ zkVM | ZK ON | `3.20 s` | `78.0 ms` | `348.7 KiB` | `256.63 MiB` | `115,572` (`log₂=18`) | `1,537 / 5,432 / 0` | `2 / 2 / 2` | `REJECTED` |
+| 1. Private Token Transfer | PQ zkVM | ZK OFF | `1.15 s` | `30.7 ms` | `283.5 KiB` | `256.63 MiB` | `115,572` (`log₂=18`) | `1,537 / 5,432 / 0` | `2 / 2 / 2` | `REJECTED` |
+| 2. Ethereum Signature Claim | v6.1.0 | Chonk ZK: ON | `8.52 s` (`7.58 s` Chonk) | `121.0 ms` | `62.0 KiB` | `263.13 MiB` | `295,576` (`6` circuits) | — | `2 / 1 / 1` | `REJECTED` |
+| 2. Ethereum Signature Claim | PQ zkVM | ZK ON | `6.62 s` | `147.2 ms` | `440.1 KiB` | `504.75 MiB` | `321,113` (`log₂=19`) | `1,973 / 14,756 / 665` | `2 / 1 / 1` | `REJECTED` |
+| 3. zkPassport Verification | v6.1.0 | Chonk ZK: ON | `9.12 s` (`7.82 s` Chonk) | `121.6 ms` | `62.0 KiB` | `263.38 MiB` | `276,614` (`7` circuits) | — | `2 / 1 / 1` | `REJECTED` |
+| 3. zkPassport Verification | PQ zkVM | ZK ON | `6.08 s` | `150.9 ms` | `446.0 KiB` | `536.81 MiB` | `329,864` (`log₂=19`) | `2,253 / 31,833 / 1,309` | `2 / 1 / 1` | `REJECTED` |
+
+### PQ Optimization Summary (Before → After)
+
+| Scenario | Native Cycles | Native ZK / Plain | Browser 8T WASM (ZK ON) | Browser WASM Heap | MulMod Rows |
+|---|---:|---:|---:|---:|---:|
+| **1. Private Token Transfer** | `288,791` → **`115,652`** (−60%) | `839.3` / `290.9 ms` → **`496.4` / `161.2 ms`** | `4.55 s` → **`3.20 s`** (ZK OFF: **`1.15 s`**) | `480.0` → **`256.6 MiB`** | `0` → `0` |
+| **2. Ethereum Signature Claim** | `612,872` → **`323,971`** (−47%) | `1,540.6` / `612.4 ms` → **`1,226.4` / `564.5 ms`** | `8.68 s` → **`6.62 s`** | `810.1` → **`504.8 MiB`** | `1,606` → **`671`** (−58%) |
+| **3. zkPassport Verification** | `1,489,455` → **`329,864`** (−78%) | `3,719.7` / `1,418.3 ms` → **`1,320.5` / `486.9 ms`** | `22.45 s` → **`6.08 s`** (**3.7× faster**) | `1,270.6` → **`536.8 MiB`** | `6,784` → **`1,309`** (−81%) |
+
+*(Standalone RSA-2048 dropped from `1,220,021` cycles / `6,784` mulmods to **`115,503` cycles / `1,309` mulmods** — a 10.6× cycle reduction via $O(n)$ Fiat-Shamir polynomial verification mod $2^{256} - 189$.)*
 
 ### v6.1.0 Chonk Circuit Breakdown (`pxe.profileTx`)
 
