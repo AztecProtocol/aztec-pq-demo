@@ -1,0 +1,9 @@
+[package]
+name = "zkpassport_credentials_contract"
+type = "contract"
+
+[dependencies]
+aztec = { git = "https://github.com/aztec-labs-eng/aztec-nr", tag = "v6.1.0", directory = "aztec" }
+zkpassport_aztec_verifier = { git = "https://github.com/zkpassport/zkpassport-packages", tag = "v0.2.0-beta.8", directory = "packages/aztec/noir/verifier" }
+zkpassport = { git = "https://github.com/zkpassport/zkpassport-packages", tag = "v0.2.0-beta.8", directory = "packages/aztec/noir/core" }
+zkpassport_registry_contract = { git = "https://github.com/zkpassport/zkpassport-packages", tag = "v0.2.0-beta.8", directory = "packages/aztec/noir/registry_contract" }

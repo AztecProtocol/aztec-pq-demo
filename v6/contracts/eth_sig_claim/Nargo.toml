@@ -1,0 +1,2 @@
+[workspace]
+members = ["eth_sig_claim_contract"]

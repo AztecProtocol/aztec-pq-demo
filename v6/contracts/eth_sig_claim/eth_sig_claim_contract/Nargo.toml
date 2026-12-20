@@ -1,0 +1,9 @@
+[package]
+name = "eth_sig_claim_contract"
+type = "contract"
+authors = ["aztec-pq-demo"]
+compiler_version = ">=1.0.0"
+
+[dependencies]
+aztec = { git = "https://github.com/aztec-labs-eng/aztec-nr", tag = "v6.1.0", directory = "aztec" }
+keccak256 = { git = "https://github.com/noir-lang/keccak256", tag = "v0.1.3" }
