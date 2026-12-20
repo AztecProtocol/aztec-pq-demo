@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/pq-demo-core"]
+# `pq-demo-wasm` is its own workspace: pinned nightly + build-std + shared-memory link flags
+# (`crates/pq-demo-wasm/.cargo/config.toml`), mirroring `aztec-zkvm/vm/bindings/zkvm-js/`.
+exclude = ["crates/pq-demo-wasm"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,17 @@
+# Mirrors aztec-zkvm/vm/bindings/zkvm-js/wasm/.cargo/config.toml:
+# wasm threads (atomics + shared imported memory, max 4 GiB), SIMD, TLS exports for
+# wasm-bindgen-rayon workers, getrandom's browser backend; std rebuilt with atomics.
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "getrandom_backend=\"wasm_js\"", "-C", "target-feature=+atomics,+bulk-memory,+simd128",
+  "-C", "link-arg=--shared-memory", "-C", "link-arg=--import-memory", "-C", "link-arg=--max-memory=4294967296",
+  "-C", "link-arg=--export=__wasm_init_tls", "-C", "link-arg=--export=__tls_size",
+  "-C", "link-arg=--export=__tls_align", "-C", "link-arg=--export=__tls_base", "-C", "link-arg=--export=__heap_base"]
+
+[unstable]
+build-std = ["panic_abort", "std"]
+
+[target.'cfg(target_arch = "wasm32")']
+rustflags = ["-C", "target-cpu=generic"]

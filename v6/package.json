@@ -1,0 +1,31 @@
+{
+  "name": "aztec-pq-demo-v6",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=26.12.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "prepare-crs": "node scripts/prepare-crs.mjs"
+  },
+  "dependencies": {
+    "@aztec-foundation/bb.js": "6.1.0",
+    "@aztec-labs/accounts": "6.1.0",
+    "@aztec-labs/aztec.js": "6.1.0",
+    "@aztec-labs/bb-prover": "6.1.0",
+    "@aztec-labs/constants": "6.1.0",
+    "@aztec-labs/ethereum": "6.1.0",
+    "@aztec-labs/foundation": "6.1.0",
+    "@aztec-labs/noir-contracts.js": "6.1.0",
+    "@aztec-labs/protocol-contracts": "6.1.0",
+    "@aztec-labs/pxe": "6.1.0",
+    "@aztec-labs/stdlib": "6.1.0",
+    "@aztec-labs/wallets": "6.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.17",
+    "typescript": "5.8.3"
+  }
+}

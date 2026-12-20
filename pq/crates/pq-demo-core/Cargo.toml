@@ -1,0 +1,22 @@
+[package]
+name = "pq-demo-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Shared Ring-0 harness for the offline Aztec PQ demo (native x86_64 and wasm32-unknown-unknown)"
+
+[dependencies]
+ring_kernel = { path = "/mnt/user-data/zac/aztec-bakeoff/aztec-zkvm/vm/crates/ring_kernel" }
+verifier = { path = "/mnt/user-data/zac/aztec-bakeoff/aztec-zkvm/vm/crates/verifier" }
+node_verifier = { path = "/mnt/user-data/zac/aztec-bakeoff/aztec-zkvm/vm/crates/node_verifier" }
+isa = { path = "/mnt/user-data/zac/aztec-bakeoff/aztec-zkvm/vm/crates/isa" }
+primitives = { package = "experimental_primitives", path = "/mnt/user-data/zac/aztec-bakeoff/aztec-zkvm/vm/crates/experimental_prover/primitives" }
+experimental_lean_vm_core = { path = "/mnt/user-data/zac/aztec-bakeoff/aztec-zkvm/vm/crates/experimental_prover/lean_vm_core" }
+parallel = { package = "experimental_parallel", path = "/mnt/user-data/zac/aztec-bakeoff/aztec-zkvm/vm/crates/experimental_prover/parallel" }
+zkdsl_compiler = { path = "/mnt/user-data/zac/aztec-bakeoff/aztec-zkvm/vm/crates/zkdsl_compiler" }
+keccak256 = { path = "/mnt/user-data/zac/aztec-bakeoff/aztec-zkvm/vm/crates/keccak256" }
+pq1 = { path = "/mnt/user-data/zac/aztec-bakeoff/aztec-zkvm/protocol/pq1" }
+leansphincs = { version = "=0.1.0", default-features = false, features = ["signing"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+web-time = "1"
