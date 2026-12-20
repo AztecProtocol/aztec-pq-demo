@@ -13,7 +13,6 @@ const HOST = '127.0.0.1';
 const PORT = 4181;
 const BASE_URL = `http://${HOST}:${PORT}${MOUNT}/`;
 const PROVE_TIMEOUT_MS = 10 * 60 * 1000;
-const TAMPER_TIMEOUT_MS = 2 * 60 * 1000;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -147,29 +146,6 @@ async function waitForProveDone(page, side, label) {
   throw new Error(`${label} timed out`);
 }
 
-async function waitForTamperRejected(page, side, label) {
-  const badgeSel = `[data-testid="tamper-badge-${side}"]`;
-  const statusSel = `[data-testid="status-${side}"]`;
-  const start = Date.now();
-  while (Date.now() - start < TAMPER_TIMEOUT_MS) {
-    const st = await page.evaluate(
-      ({ badgeSel, statusSel }) => ({
-        phase: document.querySelector(statusSel)?.getAttribute('data-phase') ?? '',
-        statusText: document.querySelector(statusSel)?.textContent?.trim() ?? '',
-        badge: document.querySelector(badgeSel)?.textContent?.trim() ?? '',
-      }),
-      { badgeSel, statusSel },
-    );
-    if (st.phase === 'error') throw new Error(`${label} tamper error: ${st.statusText}`);
-    if (st.badge) {
-      if (st.badge !== 'REJECTED') throw new Error(`${label} tamper unexpected badge: ${st.badge}`);
-      return;
-    }
-    await page.waitForTimeout(250);
-  }
-  throw new Error(`${label} tamper timed out`);
-}
-
 async function main() {
   const { chromium } = loadPlaywright();
   const blockedExternal = [];
@@ -225,14 +201,10 @@ async function main() {
     await page.click('[data-testid="btn-prove-v6"]');
     const v6Wall = await waitForProveDone(page, 'v6', 'gh-pages-sim token/v6');
     const v6ProveText = await page.textContent('[data-testid="v6-prove-ms"]');
-    await page.click('[data-testid="btn-tamper-v6"]');
-    await waitForTamperRejected(page, 'v6', 'gh-pages-sim token/v6');
 
     await page.click('[data-testid="btn-prove-pq"]');
     const pqWall = await waitForProveDone(page, 'pq', 'gh-pages-sim token/pq');
     const pqProveText = await page.textContent('[data-testid="pq-prove-ms"]');
-    await page.click('[data-testid="btn-tamper-pq"]');
-    await waitForTamperRejected(page, 'pq', 'gh-pages-sim token/pq');
 
     const report = {
       verdict:

@@ -233,7 +233,7 @@ async function ensureCrsPreseeded(requestId: number, scenario: ScenarioId): Prom
     requestId,
     scenario,
     phase: 'loading_crs',
-    message: 'Checking & pre-seeding local CRS in IndexedDB (zero external network)…',
+    message: 'Loading proving parameters…',
   });
 
   for (const item of CRS_FILES) {
@@ -246,7 +246,7 @@ async function ensureCrsPreseeded(requestId: number, scenario: ScenarioId): Prom
       requestId,
       scenario,
       phase: 'loading_crs',
-      message: `Loading same-origin ${item.label} (${(item.minBytes / (1024 * 1024)).toFixed(1)} MiB) into IndexedDB…`,
+      message: 'Loading proving parameters…',
     });
     let bytes: Uint8Array;
     if ('parts' in item) {
@@ -304,7 +304,7 @@ async function ensureBarretenberg(requestId: number, scenario: ScenarioId, reque
         requestId,
         scenario,
         phase: 'init_wasm',
-        message: `Initializing Barretenberg Chonk WASM (${threads} threads, local CRS)…`,
+        message: 'Initializing prover…',
       });
       const bb = await Barretenberg.initSingleton({ threads });
       return { bb, threads };
@@ -334,7 +334,7 @@ async function ensureFixtures(requestId: number, scenario: ScenarioId): Promise<
         requestId,
         scenario,
         phase: 'loading_fixtures',
-        message: 'Loading offline v6-snapshot.json & compiled contract artifacts…',
+        message: 'Loading proving parameters…',
       });
       const snapRes = await fetch(resolveAsset('fixtures/v6-snapshot.json'));
       if (!snapRes.ok) {
@@ -449,7 +449,7 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       requestId,
       scenario,
       phase: 'init_pxe',
-      message: 'Booting fresh ephemeral PXE & syncing Alice account from offline snapshot…',
+      message: 'Preparing transaction…',
     });
 
     wallet = (await OfflineBrowserWallet.create(offlineNode, {
@@ -551,7 +551,7 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       requestId,
       scenario,
       phase: 'proving',
-      message: `Proving ${scenario} with ClientIVC / Chonk (${threads} threads)…`,
+      message: 'Generating proof…',
     });
 
     const paymentMethod = new SponsoredFeePaymentMethod(fpcInstance.address);
@@ -573,7 +573,7 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       requestId,
       scenario,
       phase: 'verifying',
-      message: 'Verifying Chonk proof via Barretenberg chonkVerifyFromFields…',
+      message: 'Verifying proof…',
     });
 
     const verifyRes = await verifyTxChonkProof(bb, tx);

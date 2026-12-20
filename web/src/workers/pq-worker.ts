@@ -82,7 +82,7 @@ async function ensureWasm(requestId: number, scenario: ScenarioId, requestedThre
         requestId,
         scenario,
         phase: 'init_wasm',
-        message: 'Loading local PQ zkVM WASM module (pq-wasm/pq_demo_wasm.js)…',
+        message: 'Loading prover…',
       });
       const mod = (await import(/* @vite-ignore */ jsUrl)) as PqWasmModule;
       await mod.default({ module_or_path: wasmUrl });
@@ -99,7 +99,7 @@ async function ensureWasm(requestId: number, scenario: ScenarioId, requestedThre
           requestId,
           scenario,
           phase: 'init_wasm',
-          message: `Initializing rayon WASM thread pool (${desired} threads)…`,
+          message: 'Loading prover…',
         });
         await mod.initThreadPool(desired);
         activeThreads = mod.initThreads(desired);
@@ -126,7 +126,7 @@ async function handleProve(msg: Extract<PqWorkerRequest, { type: 'prove' }>): Pr
       requestId,
       scenario,
       phase: 'proving',
-      message: `Proving ${scenario} on PQ zkVM (ZK ${zk ? 'ON' : 'OFF'}, ${threadsUsed} threads)…`,
+      message: 'Generating proof…',
     });
 
     let raw: RawPqProveResult;
@@ -163,7 +163,7 @@ async function handleProve(msg: Extract<PqWorkerRequest, { type: 'prove' }>): Pr
       requestId,
       scenario,
       phase: 'verifying',
-      message: `Independently verifying proof via verifyPqTx (ClassPolicy::${zk ? 'Zk' : 'AnyProof'})…`,
+      message: 'Verifying proof…',
     });
 
     const tVerify = performance.now();
