@@ -1,0 +1,38 @@
+{
+  "bbJsVersion": "6.1.0",
+  "sourceDir": "/mnt/user-data/zac/.bb-crs",
+  "format": "bn254-g1-compressed-32b-per-point",
+  "files": {
+    "bn254G1": {
+      "file": "bn254_g1_compressed.dat",
+      "url": "crs/bn254_g1_compressed.dat",
+      "compressed": true,
+      "points": 131072,
+      "bytesPerPoint": 32,
+      "bytes": 4194304,
+      "uncompressedBytes": 8388608,
+      "sourceBytes": 2147483712,
+      "sha256": "fad8203ae1fd103658d4bb33b2b4cf126a28352b5de4684737cff23cc15fb94b",
+      "idbKey": "aztecDemo_g1_131072"
+    },
+    "bn254G2": {
+      "file": "bn254_g2.dat",
+      "url": "crs/bn254_g2.dat",
+      "points": 2,
+      "bytes": 128,
+      "sourceBytes": 128,
+      "sha256": "01797bfc4de5a96f0e516a9ea4537d18786dc30cb991aca4274c95822b69c32f",
+      "idbKey": "aztecDemo_g2"
+    },
+    "grumpkinG1": {
+      "file": "grumpkin_g1_v2.flat.dat",
+      "url": "crs/grumpkin_g1_v2.flat.dat",
+      "points": 32768,
+      "bytesPerPoint": 64,
+      "bytes": 2097152,
+      "sourceBytes": 4194304,
+      "sha256": "72b8cdad9da82b666987e5fe6f5a0804e3a9b5ba750aa5d451b514442fe157b2",
+      "idbKey": "aztecDemo_grumpkin_32768"
+    }
+  }
+}
