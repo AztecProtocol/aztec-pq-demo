@@ -1,6 +1,6 @@
 # Aztec Mainnet v6.1.0 vs. Post-Quantum zkVM — Offline Proving Demo
 
-**Live site:** https://zac-williamson.github.io/aztec-pq-demo/
+**Live site:** https://aztecprotocol.github.io/aztec-pq-demo/
 
 100% offline, client-side Web Worker comparison between:
 
