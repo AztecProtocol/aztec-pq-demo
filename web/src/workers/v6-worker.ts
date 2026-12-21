@@ -187,9 +187,9 @@ async function getBbWasmMemoryBytes(bb: Barretenberg): Promise<number | null> {
     const anyBb = bb as unknown as {
       backend?: { wasm?: { memSize?: () => Promise<number> | number } };
     };
-    const fn = anyBb.backend?.wasm?.memSize;
-    if (typeof fn === 'function') {
-      const size = await fn.call(anyBb.backend?.wasm);
+    const wasm = anyBb.backend?.wasm;
+    if (wasm && typeof wasm.memSize === 'function') {
+      const size = await wasm.memSize();
       if (typeof size === 'number' && Number.isFinite(size) && size > 0) {
         return size;
       }
@@ -726,9 +726,11 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
       details.minAge = demo.zkpassport.ageMinAge ?? 18;
     }
 
-    // Wire live Barretenberg ClientIVC folding updates to the UI progress bar.
+    // Wire live Barretenberg ClientIVC folding updates to the UI progress bar & circuit pipeline.
+    let observedTotalCircuits = 0;
     activeChonkObserver = {
       onStart: (total) => {
+        observedTotalCircuits = total;
         post({
           type: 'status',
           requestId,
@@ -736,10 +738,14 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
           phase: 'proving',
           stageId: 'fold',
           stageFraction: total > 0 ? 0.04 : 0.1,
+          activeCircuitIndex: 0,
+          completedCircuits: 0,
+          totalCircuits: total,
           message: `Preparing to fold ${total} circuits into a single ClientIVC proof`,
         });
       },
       onCircuitStart: (idx, total, name) => {
+        observedTotalCircuits = total;
         const denom = Math.max(1, total);
         post({
           type: 'status',
@@ -748,10 +754,14 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
           phase: 'proving',
           stageId: 'fold',
           stageFraction: Math.max(0.05, idx / denom),
+          activeCircuitIndex: idx,
+          completedCircuits: idx,
+          totalCircuits: total,
           message: describeCircuit(name, Math.min(idx + 1, total), total),
         });
       },
       onCircuitDone: (doneCount, total, name) => {
+        observedTotalCircuits = total;
         const denom = Math.max(1, total);
         post({
           type: 'status',
@@ -760,6 +770,9 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
           phase: 'proving',
           stageId: 'fold',
           stageFraction: Math.min(1, doneCount / denom),
+          activeCircuitIndex: Math.min(doneCount, total),
+          completedCircuits: doneCount,
+          totalCircuits: total,
           message: describeCircuit(name, Math.min(doneCount, total), total),
         });
       },
@@ -771,6 +784,8 @@ async function handleProve(msg: Extract<V6WorkerRequest, { type: 'prove' }>): Pr
           phase: 'proving',
           stageId: 'finalize',
           stageFraction: 0.2,
+          completedCircuits: observedTotalCircuits,
+          totalCircuits: observedTotalCircuits,
           message: 'Combining all folded circuits into the final zero-knowledge proof',
         });
       },

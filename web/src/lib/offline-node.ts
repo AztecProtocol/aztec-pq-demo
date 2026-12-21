@@ -74,6 +74,7 @@ import {
 } from '@aztec-labs/stdlib/trees';
 import {
   BlockHeader,
+  DroppedTxReceipt,
   type GetTxReceiptOptions,
   type IndexedTxEffect,
   type PublicSimulationOutput,
@@ -790,7 +791,7 @@ export class OfflineAztecNode implements AztecNode {
   ): Promise<TxReceipt<TGetTxReceiptOptions>> {
     const key = txHash.toString();
     if (!this.snapshot.txReceipts || !hasOwn(this.snapshot.txReceipts, key)) {
-      throw new OfflineSnapshotMissError('getTxReceipt', key);
+      return new DroppedTxReceipt(txHash) as TxReceipt<TGetTxReceiptOptions>;
     }
     return TxReceiptSchema.parse(this.snapshot.txReceipts[key]) as TxReceipt<TGetTxReceiptOptions>;
   }

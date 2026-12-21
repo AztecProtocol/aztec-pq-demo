@@ -19,6 +19,11 @@ interface StageConfig {
   tauSec: number;
 }
 
+interface PipelineNode {
+  title: string;
+  detail: string;
+}
+
 const PQ_STAGES: StageConfig[] = [
   { id: 'execute', label: 'Execute in zkVM', color: '#38bdf8', weight: 20, tauSec: 0.25 },
   { id: 'prove', label: 'Generate Proof', color: '#34d399', weight: 80, tauSec: 2.2 },
@@ -30,6 +35,55 @@ const V6_STAGES: StageConfig[] = [
   { id: 'finalize', label: 'Finalize Proof', color: '#f472b6', weight: 30, tauSec: 2.5 },
 ];
 
+const PQ_PIPELINES: Record<ScenarioId, PipelineNode[]> = {
+  token: [
+    { title: 'Account', detail: 'leanSPHINCS sig' },
+    { title: 'Fee Payer', detail: 'Sponsored fee' },
+    { title: 'Private Token', detail: 'Spend & mint notes' },
+    { title: 'Privacy Kernel', detail: 'Nullifiers & roots' },
+  ],
+  eth_sig: [
+    { title: 'Account', detail: 'leanSPHINCS sig' },
+    { title: 'Fee Payer', detail: 'Sponsored fee' },
+    { title: 'Eth Signature', detail: 'EIP-191 + secp256k1' },
+    { title: 'Privacy Kernel', detail: 'Nullifier & claim' },
+  ],
+  zkpassport: [
+    { title: 'Account', detail: 'leanSPHINCS sig' },
+    { title: 'Fee Payer', detail: 'Sponsored fee' },
+    { title: 'Passport Check', detail: 'RSA-2048 & age ≥ 18' },
+    { title: 'Privacy Kernel', detail: 'Nullifier & badge' },
+  ],
+};
+
+const V6_PIPELINES: Record<ScenarioId, PipelineNode[]> = {
+  token: [
+    { title: 'Account', detail: 'Schnorr sig' },
+    { title: 'Fee Payer', detail: 'Sponsored fee' },
+    { title: 'Private Token', detail: 'Spend & mint notes' },
+    { title: 'Kernel Init', detail: 'Combine 3 calls' },
+    { title: 'Kernel Reset', detail: 'Seal notes' },
+    { title: 'Hiding Kernel', detail: 'Hide metadata' },
+  ],
+  eth_sig: [
+    { title: 'Account', detail: 'Schnorr sig' },
+    { title: 'Fee Payer', detail: 'Sponsored fee' },
+    { title: 'Eth Signature', detail: 'EIP-191 + secp256k1' },
+    { title: 'Kernel Init', detail: 'Combine 3 calls' },
+    { title: 'Kernel Reset', detail: 'Seal notes' },
+    { title: 'Hiding Kernel', detail: 'Hide metadata' },
+  ],
+  zkpassport: [
+    { title: 'Account', detail: 'Schnorr sig' },
+    { title: 'Fee Payer', detail: 'Sponsored fee' },
+    { title: 'Age Claim', detail: 'Check age ≥ 18' },
+    { title: 'Proof Registry', detail: 'Verify proof' },
+    { title: 'Kernel Init', detail: 'Combine 4 calls' },
+    { title: 'Kernel Reset', detail: 'Seal notes' },
+    { title: 'Hiding Kernel', detail: 'Hide metadata' },
+  ],
+};
+
 interface SideState<R, S extends StageId> {
   phase: WorkerPhase;
   stageId: S | null;
@@ -40,6 +94,9 @@ interface SideState<R, S extends StageId> {
   proveStartedAt: number | null;
   stageStartedAt: number | null;
   frozenProveMs: number | null;
+  activeCircuitIndex: number | null;
+  completedCircuits: number;
+  totalCircuits: number | null;
 }
 
 interface WarmState {
@@ -57,6 +114,9 @@ const EMPTY_SIDE = <R, S extends StageId>(): SideState<R, S> => ({
   proveStartedAt: null,
   stageStartedAt: null,
   frozenProveMs: null,
+  activeCircuitIndex: null,
+  completedCircuits: 0,
+  totalCircuits: null,
 });
 
 const SCENARIOS: ScenarioId[] = ['token', 'eth_sig', 'zkpassport'];
@@ -85,7 +145,7 @@ const SCENARIO_META: Record<
     title: 'zkPassport',
     tabSub: 'Age ≥ 18 verification',
     description:
-      'Proves the passport holder is 18 or older without revealing identity details. Note: Post-Quantum verifies the full RSA-2048 passport signature directly, while Mainnet v6 recursively verifies a pre-computed proof.',
+      'Proves the passport holder is 18 or older without revealing identity details. Post-Quantum verifies the full RSA-2048 passport signature directly, while Mainnet v6 recursively verifies a pre-computed proof.',
   },
 };
 
@@ -127,6 +187,98 @@ function isBusy(phase: WorkerPhase): boolean {
   );
 }
 
+interface TxPipelineProps {
+  side: 'pq' | 'v6';
+  nodes: PipelineNode[];
+  phase: WorkerPhase;
+  stageId: StageId | null;
+  liveProveMs: number | null;
+  activeCircuitIndex: number | null;
+  completedCircuits: number;
+}
+
+function TxPipeline({
+  side,
+  nodes,
+  phase,
+  stageId,
+  liveProveMs,
+  activeCircuitIndex,
+  completedCircuits,
+}: TxPipelineProps) {
+  const proving = phase === 'proving';
+  const verifying = phase === 'verifying';
+  const done = phase === 'verified';
+
+  const label =
+    side === 'pq'
+      ? '1 unified zkVM proof'
+      : `${nodes.length} separate folded circuits`;
+
+  const frameState =
+    side === 'pq' && proving && liveProveMs !== null && liveProveMs >= 350
+      ? 'pulsing'
+      : side === 'v6' && proving && stageId === 'finalize'
+        ? 'pulsing'
+        : done || verifying
+          ? 'complete'
+          : 'idle';
+
+  const nodeState = (idx: number): 'pending' | 'active' | 'done' => {
+    if (done || verifying) return 'done';
+    if (!proving) return 'pending';
+    if (side === 'pq') {
+      const elapsed = liveProveMs ?? 0;
+      if (elapsed >= 350) return 'active';
+      const step = Math.min(nodes.length - 1, Math.floor((elapsed / 350) * nodes.length));
+      if (idx < step) return 'done';
+      if (idx === step) return 'active';
+      return 'pending';
+    }
+    if (stageId === 'finalize') return 'done';
+    if (stageId === 'fold') {
+      if (idx < completedCircuits) return 'done';
+      if (activeCircuitIndex !== null && idx === activeCircuitIndex) return 'active';
+      return 'pending';
+    }
+    // witness stage: first node lights up while witness execution starts
+    return idx === 0 ? 'active' : 'pending';
+  };
+
+  return (
+    <div className={`pipeline ${side} ${frameState}`} data-testid={`pipeline-${side}`}>
+      <div className="pipeline-caption">
+        <span>{label}</span>
+        {side === 'v6' && proving && stageId === 'fold' && (
+          <span className="pipeline-count">
+            {Math.min(completedCircuits + 1, nodes.length)} / {nodes.length}
+          </span>
+        )}
+      </div>
+      <div className="pipeline-track">
+        {nodes.map((node, idx) => {
+          const st = nodeState(idx);
+          return (
+            <div key={node.title} className="pipeline-step">
+              <div className={`pipeline-box ${st}`} data-node-state={st}>
+                <span className="pipeline-box-title">
+                  {st === 'done' ? `✓ ${node.title}` : node.title}
+                </span>
+                <span className="pipeline-box-detail">{node.detail}</span>
+              </div>
+              {idx < nodes.length - 1 && (
+                <span className={`pipeline-arrow ${st === 'done' ? 'done' : st === 'active' ? 'active' : ''}`} aria-hidden="true">
+                  →
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 interface StageProgressBarProps {
   side: 'pq' | 'v6';
   stages: StageConfig[];
@@ -155,7 +307,6 @@ function StageProgressBar({
   const errored = phase === 'error';
 
   const barVisible = proving || verifying || done;
-  // For PQ, smoothly transition Execute (0..0.35s) into Generate Proof while proving runs in WASM.
   const effectiveStageId: StageId | null =
     side === 'pq' && proving && stageId === 'execute' && liveProveMs !== null && liveProveMs >= 350
       ? 'prove'
@@ -200,7 +351,6 @@ function StageProgressBar({
         >
           {headline}
         </div>
-        {/* Live elapsed timer shown ONLY during proving — never a second conflicting number once verified */}
         {proving && liveProveMs !== null && (
           <span className="elapsed-timer running" data-testid={`elapsed-${side}`}>
             {fmtElapsed(liveProveMs)}
@@ -363,6 +513,9 @@ export default function App() {
               proveStartedAt: null,
               stageStartedAt: null,
               frozenProveMs: msg.result.proveMs,
+              activeCircuitIndex: null,
+              completedCircuits: 0,
+              totalCircuits: null,
             },
           }));
           pqWaitersRef.current.get(msg.requestId)?.resolve();
@@ -431,6 +584,11 @@ export default function App() {
                 stageStartedAt:
                   msg.provingStarted || stageChanged || !cur.stageStartedAt ? now : cur.stageStartedAt,
                 frozenProveMs,
+                activeCircuitIndex:
+                  msg.activeCircuitIndex !== undefined ? msg.activeCircuitIndex : cur.activeCircuitIndex,
+                completedCircuits:
+                  msg.completedCircuits !== undefined ? msg.completedCircuits : cur.completedCircuits,
+                totalCircuits: msg.totalCircuits !== undefined ? msg.totalCircuits : cur.totalCircuits,
               },
             };
           });
@@ -448,6 +606,9 @@ export default function App() {
               proveStartedAt: null,
               stageStartedAt: null,
               frozenProveMs: msg.result.proveMs,
+              activeCircuitIndex: null,
+              completedCircuits: msg.result.circuitsCount ?? 0,
+              totalCircuits: msg.result.circuitsCount ?? null,
             },
           }));
           v6WaitersRef.current.get(msg.requestId)?.resolve();
@@ -481,7 +642,6 @@ export default function App() {
     return v6WorkerRef.current;
   }, []);
 
-  // Silently preload both provers and the minimal 6 MiB compressed reference string on page load.
   useEffect(() => {
     const startWarmup = () => {
       const pqWorker = ensurePqWorker();
@@ -535,6 +695,9 @@ export default function App() {
           proveStartedAt: null,
           stageStartedAt: null,
           frozenProveMs: null,
+          activeCircuitIndex: null,
+          completedCircuits: 0,
+          totalCircuits: null,
         },
       }));
       const worker = ensurePqWorker();
@@ -570,6 +733,9 @@ export default function App() {
           proveStartedAt: null,
           stageStartedAt: null,
           frozenProveMs: null,
+          activeCircuitIndex: null,
+          completedCircuits: 0,
+          totalCircuits: null,
         },
       }));
       const worker = ensureV6Worker();
@@ -650,7 +816,14 @@ export default function App() {
       </nav>
 
       <section className="panel">
-        <p className="scenario-desc">{meta.description}</p>
+        <div className="panel-copy">
+          <p className="scenario-desc">{meta.description}</p>
+          <p className="full-tx-note">
+            Unlike single-circuit privacy systems, each proof covers a full programmable Aztec
+            transaction: account signature check, sponsored fee payment, contract logic, and
+            protocol privacy kernels.
+          </p>
+        </div>
         <div className="actions">
           <button
             type="button"
@@ -703,6 +876,15 @@ export default function App() {
             liveProveMs={pqLiveProveMs}
             stageElapsedMs={pqStageElapsedMs}
           />
+          <TxPipeline
+            side="pq"
+            nodes={PQ_PIPELINES[activeTab]}
+            phase={curPq.phase}
+            stageId={curPq.stageId}
+            liveProveMs={pqLiveProveMs}
+            activeCircuitIndex={curPq.activeCircuitIndex}
+            completedCircuits={curPq.completedCircuits}
+          />
           <div className="card-body">
             {curPq.result && !pqBusy ? (
               <>
@@ -731,6 +913,10 @@ export default function App() {
                     <tr>
                       <th>Proof Size</th>
                       <td data-testid="pq-proof-size">{fmtBytes(curPq.result.proofBytesLen)}</td>
+                    </tr>
+                    <tr>
+                      <th>Peak Memory</th>
+                      <td data-testid="pq-memory">{fmtBytes(curPq.result.peakWasmBytes)}</td>
                     </tr>
                     <tr>
                       <th>Work</th>
@@ -786,6 +972,15 @@ export default function App() {
             liveProveMs={v6LiveProveMs}
             stageElapsedMs={v6StageElapsedMs}
           />
+          <TxPipeline
+            side="v6"
+            nodes={V6_PIPELINES[activeTab]}
+            phase={curV6.phase}
+            stageId={curV6.stageId}
+            liveProveMs={v6LiveProveMs}
+            activeCircuitIndex={curV6.activeCircuitIndex}
+            completedCircuits={curV6.completedCircuits}
+          />
           <div className="card-body">
             {curV6.result && !v6Busy ? (
               <>
@@ -806,6 +1001,10 @@ export default function App() {
                     <tr>
                       <th>Proof Size</th>
                       <td data-testid="v6-proof-size">{fmtBytes(curV6.result.proofBytesLen)}</td>
+                    </tr>
+                    <tr>
+                      <th>Peak Memory</th>
+                      <td data-testid="v6-memory">{fmtBytes(curV6.result.peakWasmBytes)}</td>
                     </tr>
                     <tr>
                       <th>Work</th>
@@ -855,6 +1054,7 @@ export default function App() {
                 <th>v6 Prove</th>
                 <th>Speedup</th>
                 <th>Proof Size (PQ / v6)</th>
+                <th>Peak Memory (PQ / v6)</th>
               </tr>
             </thead>
             <tbody>
@@ -871,6 +1071,14 @@ export default function App() {
                       : v6.result
                         ? `— / ${fmtBytes(v6.result.proofBytesLen)}`
                         : '—';
+                const memoryPair =
+                  pq.result && v6.result
+                    ? `${fmtBytes(pq.result.peakWasmBytes)} / ${fmtBytes(v6.result.peakWasmBytes)}`
+                    : pq.result
+                      ? `${fmtBytes(pq.result.peakWasmBytes)} / —`
+                      : v6.result
+                        ? `— / ${fmtBytes(v6.result.peakWasmBytes)}`
+                        : '—';
                 return (
                   <tr key={id} data-testid={`summary-row-${id}`}>
                     <td>{SCENARIO_META[id].title}</td>
@@ -878,6 +1086,7 @@ export default function App() {
                     <td className="mono">{v6.result ? fmtMs(v6.result.proveMs) : '—'}</td>
                     <td className="mono">{speedup}</td>
                     <td className="mono">{proofSizes}</td>
+                    <td className="mono">{memoryPair}</td>
                   </tr>
                 );
               })}

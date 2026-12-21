@@ -12,6 +12,7 @@ const HOST = '127.0.0.1';
 const BASE_URL = `http://${HOST}:${PORT}/`;
 const SCREENSHOT_PATH = '/tmp/aztec-pq-demo-e2e.png';
 const MID_SCREENSHOT_PATH = '/tmp/aztec-pq-demo-mid-prove.png';
+const MOBILE_SCREENSHOT_PATH = '/tmp/aztec-pq-demo-mobile.png';
 const PROVE_TIMEOUT_MS = 10 * 60 * 1000;
 
 const require = createRequire(import.meta.url);
@@ -172,7 +173,7 @@ async function waitForProveDone(page, side, label, captureMidPath) {
     if (state.elapsed) {
       sawElapsed = true;
     }
-    if (captureMidPath && !capturedMid && state.phase === 'proving' && state.slots > 0) {
+    if (captureMidPath && !capturedMid && state.phase === 'proving' && state.slots > 0 && state.text.includes('Fold Circuits')) {
       capturedMid = true;
       await page.screenshot({ path: captureMidPath, fullPage: true });
       console.log(`  [${label}] saved mid-prove screenshot to ${captureMidPath}`);
@@ -223,13 +224,22 @@ async function runSide(page, scenario, side, captureMidPath) {
     proveMs: document.querySelector(`[data-testid="${s}-prove-ms"]`)?.textContent?.trim() ?? '',
     verifyMs: document.querySelector(`[data-testid="${s}-verify-ms"]`)?.textContent?.trim() ?? '',
     proofSize: document.querySelector(`[data-testid="${s}-proof-size"]`)?.textContent?.trim() ?? '',
+    memory: document.querySelector(`[data-testid="${s}-memory"]`)?.textContent?.trim() ?? '',
     work: document.querySelector(`[data-testid="${s}-work"]`)?.textContent?.trim() ?? '',
+    pipelineNodes: document.querySelectorAll(`[data-testid="pipeline-${s}"] .pipeline-box`).length,
   }), side);
 
-  for (const [k, v] of Object.entries({ proveMs: metrics.proveMs, verifyMs: metrics.verifyMs, proofSize: metrics.proofSize })) {
+  for (const [k, v] of Object.entries({ proveMs: metrics.proveMs, verifyMs: metrics.verifyMs, proofSize: metrics.proofSize, memory: metrics.memory })) {
     if (!v || v === '—') {
       throw new Error(`${label}: expected non-empty ${k}, got "${v}"`);
     }
+  }
+  if (!metrics.memory.includes('MiB')) {
+    throw new Error(`${label}: expected Peak Memory in MiB, got "${metrics.memory}"`);
+  }
+  const expectedNodes = side === 'pq' ? 4 : scenario === 'zkpassport' ? 7 : 6;
+  if (metrics.pipelineNodes !== expectedNodes) {
+    throw new Error(`${label}: expected ${expectedNodes} pipeline boxes, got ${metrics.pipelineNodes}`);
   }
   return { label, proveWallMs: proveInfo.wallMs, metrics };
 }
@@ -358,6 +368,11 @@ async function main() {
       results.push(
         await runSide(page, scenario, 'v6', scenario === 'token' ? MID_SCREENSHOT_PATH : undefined),
       );
+      // Regression check for Tom's bug: prove token/v6 TWICE in a row on the same warm wallet.
+      if (scenario === 'token') {
+        const repeatRes = await runSide(page, 'token', 'v6');
+        console.log('Repeat prove token/v6 #2 OK:', repeatRes.metrics);
+      }
     }
 
     // Wait briefly to confirm background CRS fetches completed cleanly.
@@ -393,8 +408,8 @@ async function main() {
       throw new Error(`Expected 3 rows in summary table, got ${summaryRows.length}`);
     }
     for (const row of summaryRows) {
-      if (row.cells.length !== 5) {
-        throw new Error(`Expected 5 columns in ${row.testId}, got ${row.cells.length}`);
+      if (row.cells.length !== 6) {
+        throw new Error(`Expected 6 columns in ${row.testId}, got ${row.cells.length}`);
       }
       if (row.cells.some((c) => !c || c === '—')) {
         throw new Error(`Summary row ${row.testId} has unpopulated cell(s): ${JSON.stringify(row.cells)}`);
@@ -403,6 +418,11 @@ async function main() {
 
     await page.screenshot({ path: SCREENSHOT_PATH, fullPage: true });
     console.log(`Saved screenshot to ${SCREENSHOT_PATH}`);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(150);
+    await page.screenshot({ path: MOBILE_SCREENSHOT_PATH, fullPage: true });
+    console.log(`Saved mobile screenshot to ${MOBILE_SCREENSHOT_PATH}`);
 
     const report = {
       verdict:

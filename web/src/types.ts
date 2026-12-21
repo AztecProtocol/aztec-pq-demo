@@ -114,6 +114,9 @@ export type V6WorkerMessage =
       stageFraction?: number;
       provingStarted?: boolean;
       provingDoneMs?: number;
+      activeCircuitIndex?: number;
+      completedCircuits?: number;
+      totalCircuits?: number;
     }
   | { type: 'prove_ok'; requestId: number; result: V6ProveResult }
   | { type: 'tamper_ok'; requestId: number; result: V6TamperResult }
