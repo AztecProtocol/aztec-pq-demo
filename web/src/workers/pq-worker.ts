@@ -1,11 +1,12 @@
 /// <reference lib="webworker" />
-import type { PqStageId, PqWorkerMessage, PqWorkerRequest, ScenarioId } from '../types';
+import type { PqWorkerMessage, PqWorkerRequest, ScenarioId } from '../types';
 
 interface PqWasmModule {
   default: (moduleOrPath?: unknown) => Promise<unknown>;
   initThreadPool: (numThreads: number) => Promise<unknown>;
   initThreads: (n: number) => number;
   warmupProver: () => string;
+  warmupScenario: (scenario: string) => void;
   lastPanic: () => string;
   ping: () => string;
   wasmMemoryBytes: () => number;
@@ -63,6 +64,7 @@ let activeBaseUrl = new URL('../', self.location.href).href;
 let wasmModPromise: Promise<{ mod: PqWasmModule; threads: number }> | null = null;
 let warmPromise: Promise<{ mod: PqWasmModule; threads: number }> | null = null;
 let warmReady = false;
+const warmedScenarios = new Set<ScenarioId>();
 
 const lastArtifacts = new Map<
   ScenarioId,
@@ -88,26 +90,14 @@ function formatError(err: unknown, mod?: PqWasmModule): string {
   return base;
 }
 
-function stageDescription(scenario: ScenarioId, stage: PqStageId): string {
-  if (stage === 'prepare') {
-    if (scenario === 'token') {
-      return 'Signing the transfer with a post-quantum signature and preparing note proofs';
-    }
-    if (scenario === 'eth_sig') {
-      return 'Signing the transaction and preparing the Ethereum signature inputs';
-    }
-    return 'Signing the transaction and preparing the RSA-2048 passport verification inputs';
+function proveDescription(scenario: ScenarioId): string {
+  if (scenario === 'token') {
+    return 'Executing the private transfer in the zkVM and generating the post-quantum proof';
   }
-  if (stage === 'prove') {
-    if (scenario === 'token') {
-      return 'Executing the private transfer in the zkVM and generating the post-quantum proof';
-    }
-    if (scenario === 'eth_sig') {
-      return 'Verifying the secp256k1 signature in the zkVM and generating the post-quantum proof';
-    }
-    return 'Verifying the RSA-2048 passport signature in the zkVM and generating the post-quantum proof';
+  if (scenario === 'eth_sig') {
+    return 'Verifying the secp256k1 signature in the zkVM and generating the post-quantum proof';
   }
-  return 'Checking the proof locally against the protocol verification key';
+  return 'Verifying the RSA-2048 passport signature in the zkVM and generating the post-quantum proof';
 }
 
 async function ensureWasm(requestedThreads?: number) {
@@ -141,9 +131,35 @@ async function ensureWarmed(requestedThreads?: number) {
   if (!warmPromise) {
     warmPromise = (async () => {
       const loaded = await ensureWasm(requestedThreads);
-      // Pre-compile all 3 Ring-1 contracts and KERNEL_VK in the background.
+      // Pre-initialize KERNEL_VK and prepare the default Token witness so the first click
+      // enters proving immediately with zero prepare delay.
       loaded.mod.warmupProver();
+      warmedScenarios.add('token');
       warmReady = true;
+
+      // Lazily pre-prepare the remaining two scenarios in separate turns so they never
+      // block an early click on Token.
+      setTimeout(() => {
+        try {
+          if (!warmedScenarios.has('eth_sig')) {
+            loaded.mod.warmupScenario('eth_sig');
+            warmedScenarios.add('eth_sig');
+          }
+        } catch {
+          // will retry on demand
+        }
+        setTimeout(() => {
+          try {
+            if (!warmedScenarios.has('zkpassport')) {
+              loaded.mod.warmupScenario('zkpassport');
+              warmedScenarios.add('zkpassport');
+            }
+          } catch {
+            // will retry on demand
+          }
+        }, 50);
+      }, 50);
+
       return loaded;
     })().catch((err) => {
       warmPromise = null;
@@ -162,7 +178,7 @@ async function handleWarmup(requestedThreads?: number): Promise<void> {
   post({
     type: 'warmup_status',
     ready: false,
-    message: 'Preloading post-quantum prover…',
+    message: 'Preloading…',
   });
   try {
     await ensureWarmed(requestedThreads);
@@ -186,9 +202,7 @@ async function handleProve(msg: Extract<PqWorkerRequest, { type: 'prove' }>): Pr
         requestId,
         scenario,
         phase: 'init_wasm',
-        stageId: 'prepare',
-        stageFraction: 0.15,
-        message: 'Finishing background load of the post-quantum zkVM prover…',
+        message: 'Finishing background load of the post-quantum prover…',
       });
     }
 
@@ -197,36 +211,39 @@ async function handleProve(msg: Extract<PqWorkerRequest, { type: 'prove' }>): Pr
     mod = loaded.mod;
     const threadsUsed = loaded.threads;
 
+    if (!warmedScenarios.has(scenario)) {
+      post({
+        type: 'status',
+        requestId,
+        scenario,
+        phase: 'init_pxe',
+        message: 'Loading scenario inputs…',
+      });
+      mod.warmupScenario(scenario);
+      warmedScenarios.add(scenario);
+    }
+
     const onStage = (rawStage: string) => {
-      if (rawStage === 'prepare') {
-        post({
-          type: 'status',
-          requestId,
-          scenario,
-          phase: 'init_pxe',
-          stageId: 'prepare',
-          stageFraction: 0.5,
-          message: stageDescription(scenario, 'prepare'),
-        });
-      } else if (rawStage === 'prove') {
+      if (rawStage === 'prove') {
         post({
           type: 'status',
           requestId,
           scenario,
           phase: 'proving',
-          stageId: 'prove',
+          stageId: 'execute',
           stageFraction: 0.25,
-          message: stageDescription(scenario, 'prove'),
+          provingStarted: true,
+          message: proveDescription(scenario),
         });
-      } else if (rawStage === 'verify') {
+      } else if (rawStage === 'prove_done') {
         post({
           type: 'status',
           requestId,
           scenario,
           phase: 'verifying',
-          stageId: 'verify',
-          stageFraction: 0.5,
-          message: stageDescription(scenario, 'verify'),
+          stageId: 'prove',
+          stageFraction: 1,
+          message: 'Proof complete. Checking locally…',
         });
       }
     };
@@ -255,7 +272,6 @@ async function handleProve(msg: Extract<PqWorkerRequest, { type: 'prove' }>): Pr
       raw = mod.proveZkPassportClaim('{}', zk, onStage);
     }
 
-    // Clone raw bytes so they persist cleanly for optional tamper tests.
     const stmtCopy = new Uint8Array(raw.statementBytes);
     const proofCopy = new Uint8Array(raw.proofBytes);
     lastArtifacts.set(scenario, { statementBytes: stmtCopy, proofBytes: proofCopy, zk });

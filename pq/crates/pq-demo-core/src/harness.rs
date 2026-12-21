@@ -129,8 +129,8 @@ fn prove_and_verify_inner<E: std::fmt::Debug, F: FnMut(&str)>(
     let t_prove = web_time::Instant::now();
     let (proof, stats) = prove_once(log_inv_rate).map_err(|e| format!("prove failed: {e:?}"))?;
     let prove_ms = (t_prove.elapsed().as_secs_f64() * 1e4).round() / 10.0;
+    on_stage("prove_done");
 
-    on_stage("verify");
     let t_verify = web_time::Instant::now();
     let summary = if zk {
         ring_kernel::verify_private_transfer(prep, &proof)

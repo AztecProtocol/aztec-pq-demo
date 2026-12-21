@@ -334,6 +334,14 @@ pub fn demand_page_witness(
         })
         .collect();
 
+    let active_pages = sparse_units
+        .iter()
+        .map(|(_, _, active)| active.iter().filter(|&&b| b).count())
+        .sum::<usize>();
+    if active_pages >= total_pages {
+        return Ok((total_pages, total_pages));
+    }
+
     let mut dummy_state = StateWitness::default();
     let sparse_loaded = prepare_sparse_contracts_with_state(
         &mut dummy_state,
@@ -342,7 +350,12 @@ pub fn demand_page_witness(
         |_| (GENESIS_PUBLIC.1.clone(), None),
     );
     let active_pages = sparse_loaded.loaded_pages;
-    let sparse_geom = sparse_loaded.geometry(pass1_log_mem.saturating_sub(1).max(16));
+    let start_pass2_log_mem = if active_pages.saturating_mul(2) < total_pages {
+        pass1_log_mem.saturating_sub(1).max(16)
+    } else {
+        pass1_log_mem
+    };
+    let sparse_geom = sparse_loaded.geometry(start_pass2_log_mem);
     let min_log_user = unit_specs
         .iter()
         .map(|(u, _)| u.code.len().max(1).next_power_of_two().ilog2() as usize)

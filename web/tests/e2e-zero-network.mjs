@@ -186,16 +186,19 @@ async function waitForProveDone(page, side, label, captureMidPath) {
       throw new Error(`${label} failed with worker error: ${state.text}`);
     }
     if (state.phase === 'verified' && !state.busy && sawBusy) {
-      const expectedSlots = side === 'pq' ? 3 : 4;
+      const expectedSlots = side === 'pq' ? 2 : 3;
       if (!sawProgressBar || state.slots !== expectedSlots || state.distinctColors !== expectedSlots) {
         throw new Error(`${label}: expected ${expectedSlots} distinct color segments, got slots=${state.slots} colors=${state.distinctColors}`);
       }
       if (!sawElapsed) {
         throw new Error(`${label}: expected elapsed timer during proving`);
       }
+      if (state.elapsed) {
+        throw new Error(`${label}: expected NO second conflicting elapsed pill after verified, got "${state.elapsed}"`);
+      }
       return { wallMs: Date.now() - start, statusText: state.text };
     }
-    await page.waitForTimeout(200);
+    await page.waitForTimeout(100);
   }
   throw new Error(`${label} timed out after ${PROVE_TIMEOUT_MS}ms (last status: ${lastStatus})`);
 }
@@ -285,8 +288,12 @@ async function main() {
       }
     });
 
+    const sqliteFetches = [];
     page.on('response', async (res) => {
       const u = res.url();
+      if (u.includes('sqlite3')) {
+        sqliteFetches.push(u);
+      }
       if (u.includes('/crs/')) {
         const len = Number(res.headers()['content-length'] ?? 0);
         crsFetches.push({ url: u, bytes: len, status: res.status() });
@@ -325,6 +332,25 @@ async function main() {
       throw new Error(`Expected PQ card left of v6 card, got pq=${JSON.stringify(pqBox)} v6=${JSON.stringify(v6Box)}`);
     }
     console.log(`Layout check OK: PQ left (x=${pqBox.x}) < v6 right (x=${v6Box.x})`);
+
+    // Measure background preload times for both sides.
+    const tPreload = Date.now();
+    await page.waitForFunction(
+      () => !document.querySelector('[data-testid="preload-pq"]'),
+      null,
+      { timeout: 30000 },
+    );
+    const pqPreloadMs = Date.now() - tPreload;
+    await page.waitForFunction(
+      () => !document.querySelector('[data-testid="preload-v6"]'),
+      null,
+      { timeout: 30000 },
+    );
+    const v6PreloadMs = Date.now() - tPreload;
+    console.log(`Preload OK: PQ=${(pqPreloadMs / 1000).toFixed(2)}s, v6=${(v6PreloadMs / 1000).toFixed(2)}s, sqlite3Fetches=${sqliteFetches.length}`);
+    if (sqliteFetches.length > 0) {
+      throw new Error(`Expected ZERO sqlite3 fetches (using IndexedDB store), got: ${JSON.stringify(sqliteFetches)}`);
+    }
 
     for (const scenario of ['token', 'eth_sig', 'zkpassport']) {
       await page.click(`[data-testid="tab-${scenario}"]`);

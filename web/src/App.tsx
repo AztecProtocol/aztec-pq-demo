@@ -20,16 +20,14 @@ interface StageConfig {
 }
 
 const PQ_STAGES: StageConfig[] = [
-  { id: 'prepare', label: 'Prepare & Sign', color: '#38bdf8', weight: 18, tauSec: 1.2 },
-  { id: 'prove', label: 'Execute & Prove', color: '#34d399', weight: 67, tauSec: 2.5 },
-  { id: 'verify', label: 'Verify', color: '#fbbf24', weight: 15, tauSec: 0.4 },
+  { id: 'execute', label: 'Execute in zkVM', color: '#38bdf8', weight: 20, tauSec: 0.25 },
+  { id: 'prove', label: 'Generate Proof', color: '#34d399', weight: 80, tauSec: 2.2 },
 ];
 
 const V6_STAGES: StageConfig[] = [
-  { id: 'simulate', label: 'Simulate', color: '#38bdf8', weight: 15, tauSec: 1.2 },
-  { id: 'fold', label: 'Fold Circuits', color: '#a78bfa', weight: 45, tauSec: 1.5 },
-  { id: 'finalize', label: 'Finalize Proof', color: '#f472b6', weight: 30, tauSec: 2.8 },
-  { id: 'verify', label: 'Verify', color: '#fbbf24', weight: 10, tauSec: 0.4 },
+  { id: 'witness', label: 'Execute Circuits', color: '#38bdf8', weight: 20, tauSec: 1.0 },
+  { id: 'fold', label: 'Fold Circuits', color: '#a78bfa', weight: 50, tauSec: 1.5 },
+  { id: 'finalize', label: 'Finalize Proof', color: '#f472b6', weight: 30, tauSec: 2.5 },
 ];
 
 interface SideState<R, S extends StageId> {
@@ -39,9 +37,9 @@ interface SideState<R, S extends StageId> {
   statusText: string;
   result: R | null;
   error: string | null;
-  startedAt: number | null;
+  proveStartedAt: number | null;
   stageStartedAt: number | null;
-  finishedMs: number | null;
+  frozenProveMs: number | null;
 }
 
 interface WarmState {
@@ -56,9 +54,9 @@ const EMPTY_SIDE = <R, S extends StageId>(): SideState<R, S> => ({
   statusText: 'Ready',
   result: null,
   error: null,
-  startedAt: null,
+  proveStartedAt: null,
   stageStartedAt: null,
-  finishedMs: null,
+  frozenProveMs: null,
 });
 
 const SCENARIOS: ScenarioId[] = ['token', 'eth_sig', 'zkpassport'];
@@ -136,7 +134,7 @@ interface StageProgressBarProps {
   stageId: StageId | null;
   stageFraction: number;
   statusText: string;
-  elapsedMs: number | null;
+  liveProveMs: number | null;
   stageElapsedMs: number;
 }
 
@@ -147,28 +145,40 @@ function StageProgressBar({
   stageId,
   stageFraction,
   statusText,
-  elapsedMs,
+  liveProveMs,
   stageElapsedMs,
 }: StageProgressBarProps) {
   const busy = isBusy(phase);
+  const proving = phase === 'proving';
+  const verifying = phase === 'verifying';
   const done = phase === 'verified';
   const errored = phase === 'error';
 
-  const activeIdx = done
-    ? stages.length
-    : stageId
-      ? stages.findIndex((s) => s.id === stageId)
-      : busy
-        ? 0
-        : -1;
+  const barVisible = proving || verifying || done;
+  // For PQ, smoothly transition Execute (0..0.35s) into Generate Proof while proving runs in WASM.
+  const effectiveStageId: StageId | null =
+    side === 'pq' && proving && stageId === 'execute' && liveProveMs !== null && liveProveMs >= 350
+      ? 'prove'
+      : stageId;
+
+  const activeIdx =
+    done || verifying
+      ? stages.length
+      : effectiveStageId
+        ? stages.findIndex((s) => s.id === effectiveStageId)
+        : proving
+          ? 0
+          : -1;
 
   const headline = done
     ? '✓ Verified'
-    : errored
-      ? statusText
-      : activeIdx >= 0 && activeIdx < stages.length
-        ? `Step ${activeIdx + 1} of ${stages.length}: ${stages[activeIdx].label}`
-        : statusText;
+    : verifying
+      ? 'Proof complete'
+      : errored
+        ? statusText
+        : proving && activeIdx >= 0 && activeIdx < stages.length
+          ? `Step ${activeIdx + 1} of ${stages.length}: ${stages[activeIdx].label}`
+          : statusText;
 
   const description = done
     ? 'Proof generated and verified locally.'
@@ -190,30 +200,28 @@ function StageProgressBar({
         >
           {headline}
         </div>
-        {(busy || (done && elapsedMs !== null)) && elapsedMs !== null && (
-          <span
-            className={`elapsed-timer ${busy ? 'running' : 'done'}`}
-            data-testid={`elapsed-${side}`}
-          >
-            {fmtElapsed(elapsedMs)}
+        {/* Live elapsed timer shown ONLY during proving — never a second conflicting number once verified */}
+        {proving && liveProveMs !== null && (
+          <span className="elapsed-timer running" data-testid={`elapsed-${side}`}>
+            {fmtElapsed(liveProveMs)}
           </span>
         )}
       </div>
 
-      {(busy || done) && (
+      {barVisible && (
         <>
           <div className="stage-bar" data-testid={`progress-${side}`} role="progressbar">
             {stages.map((stage, idx) => {
               let fillPct = 0;
               let isActive = false;
-              if (done || idx < activeIdx) {
+              if (done || verifying || idx < activeIdx) {
                 fillPct = 100;
-              } else if (idx === activeIdx && busy) {
+              } else if (idx === activeIdx && proving) {
                 isActive = true;
                 if (stage.id === 'fold' && stageFraction > 0) {
                   fillPct = Math.max(8, Math.min(98, stageFraction * 100));
                 } else {
-                  const base = Math.max(0.08, Math.min(0.6, stageFraction || 0.12));
+                  const base = Math.max(0.08, Math.min(0.45, stageFraction || 0.12));
                   const tSec = Math.max(0, stageElapsedMs) / 1000;
                   const smooth = base + (1 - Math.exp(-tSec / stage.tauSec)) * (0.92 - base);
                   fillPct = Math.max(8, Math.min(92, smooth * 100));
@@ -226,7 +234,9 @@ function StageProgressBar({
                   className="stage-slot"
                   style={{ flexGrow: stage.weight }}
                   data-stage-id={stage.id}
-                  data-stage-state={done || idx < activeIdx ? 'done' : isActive ? 'active' : 'pending'}
+                  data-stage-state={
+                    done || verifying || idx < activeIdx ? 'done' : isActive ? 'active' : 'pending'
+                  }
                 >
                   <div
                     className={`stage-fill ${isActive ? 'active' : ''}`}
@@ -243,7 +253,11 @@ function StageProgressBar({
           <div className="stage-legend">
             {stages.map((stage, idx) => {
               const cls =
-                done || idx < activeIdx ? 'done' : idx === activeIdx && busy ? 'active' : 'pending';
+                done || verifying || idx < activeIdx
+                  ? 'done'
+                  : idx === activeIdx && proving
+                    ? 'active'
+                    : 'pending';
               return (
                 <span key={stage.id} className={`stage-legend-item ${cls}`}>
                   <span className="stage-dot" style={{ backgroundColor: stage.color }} />
@@ -252,13 +266,13 @@ function StageProgressBar({
               );
             })}
           </div>
-
-          {description && (
-            <p className="stage-desc" data-testid={`stage-desc-${side}`}>
-              {description}
-            </p>
-          )}
         </>
+      )}
+
+      {description && (
+        <p className="stage-desc" data-testid={`stage-desc-${side}`}>
+          {description}
+        </p>
       )}
     </div>
   );
@@ -314,6 +328,11 @@ export default function App() {
             const cur = prev[msg.scenario];
             const nextStage = msg.stageId ?? cur.stageId;
             const stageChanged = nextStage !== cur.stageId;
+            const proveStartedAt = msg.provingStarted ? now : cur.proveStartedAt;
+            const frozenProveMs =
+              msg.phase === 'verifying' && cur.proveStartedAt !== null
+                ? msg.provingDoneMs ?? now - cur.proveStartedAt
+                : cur.frozenProveMs;
             return {
               ...prev,
               [msg.scenario]: {
@@ -323,31 +342,29 @@ export default function App() {
                 stageFraction: msg.stageFraction ?? (stageChanged ? 0.1 : cur.stageFraction),
                 statusText: msg.message,
                 error: null,
-                startedAt: cur.startedAt ?? now,
-                stageStartedAt: stageChanged || !cur.stageStartedAt ? now : cur.stageStartedAt,
-                finishedMs: null,
+                proveStartedAt,
+                stageStartedAt:
+                  msg.provingStarted || stageChanged || !cur.stageStartedAt ? now : cur.stageStartedAt,
+                frozenProveMs,
               },
             };
           });
         } else if (msg.type === 'prove_ok') {
           const s = msg.result.scenario;
-          setPqStates((prev) => {
-            const cur = prev[s];
-            return {
-              ...prev,
-              [s]: {
-                phase: 'verified',
-                stageId: 'verify',
-                stageFraction: 1,
-                statusText: 'Verified',
-                result: msg.result,
-                error: null,
-                startedAt: cur.startedAt,
-                stageStartedAt: cur.stageStartedAt,
-                finishedMs: cur.startedAt !== null ? now - cur.startedAt : msg.result.proveMs,
-              },
-            };
-          });
+          setPqStates((prev) => ({
+            ...prev,
+            [s]: {
+              phase: 'verified',
+              stageId: 'prove',
+              stageFraction: 1,
+              statusText: 'Verified',
+              result: msg.result,
+              error: null,
+              proveStartedAt: null,
+              stageStartedAt: null,
+              frozenProveMs: msg.result.proveMs,
+            },
+          }));
           pqWaitersRef.current.get(msg.requestId)?.resolve();
           pqWaitersRef.current.delete(msg.requestId);
         } else if (msg.type === 'error') {
@@ -358,7 +375,8 @@ export default function App() {
               phase: 'error',
               statusText: `Error: ${msg.error}`,
               error: msg.error,
-              finishedMs: null,
+              proveStartedAt: null,
+              frozenProveMs: null,
             },
           }));
           pqWaitersRef.current.get(msg.requestId)?.resolve();
@@ -395,6 +413,11 @@ export default function App() {
             const cur = prev[msg.scenario];
             const nextStage = msg.stageId ?? cur.stageId;
             const stageChanged = nextStage !== cur.stageId;
+            const proveStartedAt = msg.provingStarted ? now : cur.proveStartedAt;
+            const frozenProveMs =
+              msg.phase === 'verifying' && cur.proveStartedAt !== null
+                ? msg.provingDoneMs ?? now - cur.proveStartedAt
+                : cur.frozenProveMs;
             return {
               ...prev,
               [msg.scenario]: {
@@ -404,31 +427,29 @@ export default function App() {
                 stageFraction: msg.stageFraction ?? (stageChanged ? 0.1 : cur.stageFraction),
                 statusText: msg.message,
                 error: null,
-                startedAt: cur.startedAt ?? now,
-                stageStartedAt: stageChanged || !cur.stageStartedAt ? now : cur.stageStartedAt,
-                finishedMs: null,
+                proveStartedAt,
+                stageStartedAt:
+                  msg.provingStarted || stageChanged || !cur.stageStartedAt ? now : cur.stageStartedAt,
+                frozenProveMs,
               },
             };
           });
         } else if (msg.type === 'prove_ok') {
           const s = msg.result.scenario;
-          setV6States((prev) => {
-            const cur = prev[s];
-            return {
-              ...prev,
-              [s]: {
-                phase: 'verified',
-                stageId: 'verify',
-                stageFraction: 1,
-                statusText: 'Verified',
-                result: msg.result,
-                error: null,
-                startedAt: cur.startedAt,
-                stageStartedAt: cur.stageStartedAt,
-                finishedMs: cur.startedAt !== null ? now - cur.startedAt : msg.result.proveMs,
-              },
-            };
-          });
+          setV6States((prev) => ({
+            ...prev,
+            [s]: {
+              phase: 'verified',
+              stageId: 'finalize',
+              stageFraction: 1,
+              statusText: 'Verified',
+              result: msg.result,
+              error: null,
+              proveStartedAt: null,
+              stageStartedAt: null,
+              frozenProveMs: msg.result.proveMs,
+            },
+          }));
           v6WaitersRef.current.get(msg.requestId)?.resolve();
           v6WaitersRef.current.delete(msg.requestId);
         } else if (msg.type === 'error') {
@@ -439,7 +460,8 @@ export default function App() {
               phase: 'error',
               statusText: `Error: ${msg.error}`,
               error: msg.error,
-              finishedMs: null,
+              proveStartedAt: null,
+              frozenProveMs: null,
             },
           }));
           v6WaitersRef.current.get(msg.requestId)?.resolve();
@@ -473,7 +495,6 @@ export default function App() {
       startWarmup();
       return undefined;
     }
-    // Brief delay if COI service worker is about to reload the page.
     const timer = window.setTimeout(startWarmup, 400);
     return () => window.clearTimeout(timer);
   }, [appBaseUrl, coi, ensurePqWorker, ensureV6Worker, hwThreads]);
@@ -485,38 +506,35 @@ export default function App() {
     };
   }, []);
 
-  // Tick live elapsed timer every 50 ms only while a proof is actively running.
-  const anyScenarioBusy =
-    runningBoth ||
-    SCENARIOS.some((id) => isBusy(pqStates[id].phase) || isBusy(v6States[id].phase));
+  const anyProving = SCENARIOS.some(
+    (id) => pqStates[id].phase === 'proving' || v6States[id].phase === 'proving',
+  );
 
   useEffect(() => {
-    if (!anyScenarioBusy) return undefined;
+    if (!anyProving) return undefined;
     setNowMs(performance.now());
     const id = window.setInterval(() => {
       setNowMs(performance.now());
     }, 50);
     return () => window.clearInterval(id);
-  }, [anyScenarioBusy]);
+  }, [anyProving]);
 
   const runProvePq = useCallback(
     async (scenario: ScenarioId) => {
-      const now = performance.now();
-      setNowMs(now);
       setPqStates((prev) => ({
         ...prev,
         [scenario]: {
           ...prev[scenario],
           phase: pqWarm.ready ? 'init_pxe' : 'init_wasm',
-          stageId: 'prepare',
-          stageFraction: 0.1,
+          stageId: null,
+          stageFraction: 0,
           statusText: pqWarm.ready
-            ? 'Preparing transaction inputs…'
+            ? 'Starting prover…'
             : 'Finishing background load of the post-quantum prover…',
           error: null,
-          startedAt: now,
-          stageStartedAt: now,
-          finishedMs: null,
+          proveStartedAt: null,
+          stageStartedAt: null,
+          frozenProveMs: null,
         },
       }));
       const worker = ensurePqWorker();
@@ -538,22 +556,20 @@ export default function App() {
 
   const runProveV6 = useCallback(
     async (scenario: ScenarioId) => {
-      const now = performance.now();
-      setNowMs(now);
       setV6States((prev) => ({
         ...prev,
         [scenario]: {
           ...prev[scenario],
           phase: v6Warm.ready ? 'init_pxe' : 'loading_crs',
-          stageId: 'simulate',
-          stageFraction: 0.1,
+          stageId: null,
+          stageFraction: 0,
           statusText: v6Warm.ready
-            ? 'Simulating private contract execution…'
-            : 'Finishing background download of reference string (6 MiB) and Barretenberg…',
+            ? 'Starting prover…'
+            : 'Finishing background load of Barretenberg and reference string (6 MiB)…',
           error: null,
-          startedAt: now,
-          stageStartedAt: now,
-          finishedMs: null,
+          proveStartedAt: null,
+          stageStartedAt: null,
+          frozenProveMs: null,
         },
       }));
       const worker = ensureV6Worker();
@@ -589,21 +605,15 @@ export default function App() {
   const v6Busy = isBusy(curV6.phase);
   const anyBusy = runningBoth || pqBusy || v6Busy;
 
-  const pqElapsedMs = pqBusy
-    ? curPq.startedAt !== null
-      ? nowMs - curPq.startedAt
-      : 0
-    : curPq.finishedMs;
+  const pqLiveProveMs =
+    curPq.phase === 'proving' && curPq.proveStartedAt !== null ? nowMs - curPq.proveStartedAt : null;
   const pqStageElapsedMs =
-    pqBusy && curPq.stageStartedAt !== null ? nowMs - curPq.stageStartedAt : 0;
+    curPq.phase === 'proving' && curPq.stageStartedAt !== null ? nowMs - curPq.stageStartedAt : 0;
 
-  const v6ElapsedMs = v6Busy
-    ? curV6.startedAt !== null
-      ? nowMs - curV6.startedAt
-      : 0
-    : curV6.finishedMs;
+  const v6LiveProveMs =
+    curV6.phase === 'proving' && curV6.proveStartedAt !== null ? nowMs - curV6.proveStartedAt : null;
   const v6StageElapsedMs =
-    v6Busy && curV6.stageStartedAt !== null ? nowMs - curV6.stageStartedAt : 0;
+    curV6.phase === 'proving' && curV6.stageStartedAt !== null ? nowMs - curV6.stageStartedAt : 0;
 
   const activeSpeedup =
     curV6.result && curPq.result ? fmtSpeedup(curV6.result.proveMs, curPq.result.proveMs) : null;
@@ -690,7 +700,7 @@ export default function App() {
             stageId={curPq.stageId}
             stageFraction={curPq.stageFraction}
             statusText={curPq.statusText}
-            elapsedMs={pqElapsedMs}
+            liveProveMs={pqLiveProveMs}
             stageElapsedMs={pqStageElapsedMs}
           />
           <div className="card-body">
@@ -733,8 +743,20 @@ export default function App() {
               </>
             ) : pqBusy ? (
               <div className="running-body">
-                <div className="running-elapsed">{fmtElapsed(pqElapsedMs ?? 0)}</div>
-                <div className="running-caption">Elapsed time</div>
+                <div className="running-elapsed">
+                  {curPq.phase === 'proving' && pqLiveProveMs !== null
+                    ? fmtElapsed(pqLiveProveMs)
+                    : curPq.frozenProveMs !== null
+                      ? fmtMs(curPq.frozenProveMs)
+                      : '…'}
+                </div>
+                <div className="running-caption">
+                  {curPq.phase === 'proving'
+                    ? 'Time to prove'
+                    : curPq.phase === 'verifying'
+                      ? 'Prove time'
+                      : 'Getting ready'}
+                </div>
               </div>
             ) : (
               <div className="empty-state">
@@ -761,7 +783,7 @@ export default function App() {
             stageId={curV6.stageId}
             stageFraction={curV6.stageFraction}
             statusText={curV6.statusText}
-            elapsedMs={v6ElapsedMs}
+            liveProveMs={v6LiveProveMs}
             stageElapsedMs={v6StageElapsedMs}
           />
           <div className="card-body">
@@ -798,8 +820,20 @@ export default function App() {
               </>
             ) : v6Busy ? (
               <div className="running-body">
-                <div className="running-elapsed">{fmtElapsed(v6ElapsedMs ?? 0)}</div>
-                <div className="running-caption">Elapsed time</div>
+                <div className="running-elapsed">
+                  {curV6.phase === 'proving' && v6LiveProveMs !== null
+                    ? fmtElapsed(v6LiveProveMs)
+                    : curV6.frozenProveMs !== null
+                      ? fmtMs(curV6.frozenProveMs)
+                      : '…'}
+                </div>
+                <div className="running-caption">
+                  {curV6.phase === 'proving'
+                    ? 'Time to prove'
+                    : curV6.phase === 'verifying'
+                      ? 'Prove time'
+                      : 'Getting ready'}
+                </div>
               </div>
             ) : (
               <div className="empty-state">

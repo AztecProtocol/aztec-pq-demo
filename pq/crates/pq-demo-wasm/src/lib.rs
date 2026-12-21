@@ -4,7 +4,7 @@
 //! `ping`, `wasmMemoryBytes`, `defaultVectorsJson`), scenario provers (`proveTokenTransfer`,
 //! `proveEthSigClaim`, `proveZkPassportClaim`), and standalone Ring-0 verification (`verifyPqTx`).
 
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use pq_demo_core::ProofMetrics;
@@ -390,15 +390,104 @@ fn notify_stage(cb: &Option<js_sys::Function>, stage: &str) {
     }
 }
 
-/// Pre-compile all three Ring-1 contract programs and initialize the fixed Ring-0 `KERNEL_VK`
-/// registry so the first user click skips one-time compilation overhead.
+static DEFAULT_TOKEN_TX: OnceLock<Result<pq_demo_core::token::PreparedTokenTx, String>> =
+    OnceLock::new();
+static DEFAULT_ETH_SIG_TX: OnceLock<
+    Result<
+        (
+            pq_demo_core::Program,
+            ring_kernel::PreparedTransfer,
+            pq_demo_core::eth_sig::EthSigClaimMeta,
+        ),
+        String,
+    >,
+> = OnceLock::new();
+static DEFAULT_ZKPASSPORT_TX: OnceLock<
+    Result<(pq_demo_core::zkpassport::ZkPassportClaimInput, ring_kernel::PreparedTransfer), String>,
+> = OnceLock::new();
+
+fn default_token_tx() -> Result<&'static pq_demo_core::token::PreparedTokenTx, String> {
+    match DEFAULT_TOKEN_TX.get_or_init(|| {
+        let params = TokenTransferParams {
+            amount: 250,
+            recipient_seed: 1,
+            ..TokenTransferParams::default()
+        };
+        pq_demo_core::token::prepare_token_transfer_with_fault(
+            &params,
+            pq_demo_core::token::TokenFault::None,
+        )
+    }) {
+        Ok(tx) => Ok(tx),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+fn default_eth_sig_tx() -> Result<
+    &'static (
+        pq_demo_core::Program,
+        ring_kernel::PreparedTransfer,
+        pq_demo_core::eth_sig::EthSigClaimMeta,
+    ),
+    String,
+> {
+    match DEFAULT_ETH_SIG_TX.get_or_init(|| {
+        let params = EthSigClaimParams::default();
+        pq_demo_core::eth_sig::build_eth_sig_claim_tx(&params)
+    }) {
+        Ok(tx) => Ok(tx),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+fn default_zkpassport_tx() -> Result<
+    &'static (pq_demo_core::zkpassport::ZkPassportClaimInput, ring_kernel::PreparedTransfer),
+    String,
+> {
+    match DEFAULT_ZKPASSPORT_TX.get_or_init(|| {
+        let params = ZkPassportClaimInput::from_vectors_json_valid(DEFAULT_VECTORS_JSON)?;
+        let prep = pq_demo_core::zkpassport::build_zkpassport_witness(&params)?;
+        Ok((params, prep))
+    }) {
+        Ok(tx) => Ok(tx),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+fn is_default_json(params_json: &str) -> bool {
+    let t = params_json.trim();
+    t.is_empty() || t == "{}" || t == "null"
+}
+
+/// Pre-initialize the fixed Ring-0 `KERNEL_VK` registry, compile the Token Ring-1 contract,
+/// and pre-build the default Token witness so clicking **Prove PQ** enters proving with zero delay.
 #[wasm_bindgen(js_name = warmupProver)]
 pub fn warmup_prover() -> Result<String, JsError> {
     hook();
+    let vk = pq_demo_core::harness::warm_registry(true).map_err(jerr)?;
     let _ = pq_demo_core::token::token_program();
-    let _ = pq_demo_core::eth_sig::eth_sig_unit();
-    let _ = pq_demo_core::zkpassport::zkpassport_program();
-    pq_demo_core::harness::warm_registry(true).map_err(jerr)
+    let _ = default_token_tx().map_err(jerr)?;
+    Ok(vk)
+}
+
+/// Lazily pre-compile and prepare the witness for a specific scenario (`"token"`, `"eth_sig"`, `"zkpassport"`).
+#[wasm_bindgen(js_name = warmupScenario)]
+pub fn warmup_scenario(scenario: &str) -> Result<(), JsError> {
+    hook();
+    match scenario {
+        "token" => {
+            let _ = default_token_tx().map_err(jerr)?;
+        }
+        "eth_sig" => {
+            let _ = default_eth_sig_tx().map_err(jerr)?;
+        }
+        "zkpassport" => {
+            let _ = pq_demo_core::zkpassport::zkpassport_program();
+            let _ = default_zkpassport_tx().map_err(jerr)?;
+        }
+        other => return Err(jerr(format!("unknown scenario: {other}"))),
+    }
+    Ok(())
 }
 
 /// Prove & verify Scenario 1 (PQ Private Token Transfer) under the fixed Ring-0 `KERNEL_VK`.
@@ -410,12 +499,22 @@ pub fn prove_token_transfer(
 ) -> Result<JsValue, JsError> {
     hook();
     let params = parse_token_params(params_json)?;
-    notify_stage(&on_stage, "prepare");
-    let tx = pq_demo_core::token::prepare_token_transfer_with_fault(
-        &params,
-        pq_demo_core::token::TokenFault::None,
-    )
-    .map_err(jerr)?;
+    let default_params = TokenTransferParams {
+        amount: 250,
+        recipient_seed: 1,
+        ..TokenTransferParams::default()
+    };
+    let owned_tx;
+    let tx = if params == default_params {
+        default_token_tx().map_err(jerr)?
+    } else {
+        owned_tx = pq_demo_core::token::prepare_token_transfer_with_fault(
+            &params,
+            pq_demo_core::token::TokenFault::None,
+        )
+        .map_err(jerr)?;
+        &owned_tx
+    };
     let metrics = pq_demo_core::harness::prove_and_verify_with_program_progress(
         &tx.program,
         &tx.prepared,
@@ -455,12 +554,19 @@ pub fn prove_eth_sig_claim(
     on_stage: Option<js_sys::Function>,
 ) -> Result<JsValue, JsError> {
     hook();
+    let use_cached = is_default_json(params_json);
+    let owned_tx;
     let params = parse_eth_sig_params(params_json)?;
-    notify_stage(&on_stage, "prepare");
-    let (prog, prep, meta) = pq_demo_core::eth_sig::build_eth_sig_claim_tx(&params).map_err(jerr)?;
+    let (prog, prep, meta) = if use_cached {
+        let cached = default_eth_sig_tx().map_err(jerr)?;
+        (&cached.0, &cached.1, &cached.2)
+    } else {
+        owned_tx = pq_demo_core::eth_sig::build_eth_sig_claim_tx(&params).map_err(jerr)?;
+        (&owned_tx.0, &owned_tx.1, &owned_tx.2)
+    };
     let metrics = pq_demo_core::harness::prove_and_verify_with_program_progress(
-        &prog,
-        &prep,
+        prog,
+        prep,
         1,
         zk,
         true,
@@ -489,13 +595,21 @@ pub fn prove_zkpassport_claim(
     on_stage: Option<js_sys::Function>,
 ) -> Result<JsValue, JsError> {
     hook();
-    let params = parse_zkpassport_params(params_json)?;
-    notify_stage(&on_stage, "prepare");
-    let prep = pq_demo_core::zkpassport::build_zkpassport_witness(&params).map_err(jerr)?;
+    let use_cached = is_default_json(params_json);
+    let owned_params;
+    let owned_prep;
+    let (params, prep) = if use_cached {
+        let cached = default_zkpassport_tx().map_err(jerr)?;
+        (&cached.0, &cached.1)
+    } else {
+        owned_params = parse_zkpassport_params(params_json)?;
+        owned_prep = pq_demo_core::zkpassport::build_zkpassport_witness(&owned_params).map_err(jerr)?;
+        (&owned_params, &owned_prep)
+    };
     let digest_hex = pq_demo_core::harness::hex_encode(&prep.digest);
     let metrics = pq_demo_core::harness::prove_and_verify_with_program_progress(
         pq_demo_core::zkpassport::zkpassport_program(),
-        &prep,
+        prep,
         1,
         zk,
         true,

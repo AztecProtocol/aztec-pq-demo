@@ -8,6 +8,7 @@ pub mod harness;
 pub mod token;
 pub mod zkpassport;
 
+pub use isa::Program;
 pub use harness::{
     ProofMetrics, hex_encode, init_threads, prove_and_verify_prepared, prove_and_verify_with_program, verify_raw_tx,
 };

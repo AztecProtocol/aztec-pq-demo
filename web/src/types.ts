@@ -1,7 +1,7 @@
 export type ScenarioId = 'token' | 'eth_sig' | 'zkpassport';
 
-export type PqStageId = 'prepare' | 'prove' | 'verify';
-export type V6StageId = 'simulate' | 'fold' | 'finalize' | 'verify';
+export type PqStageId = 'execute' | 'prove';
+export type V6StageId = 'witness' | 'fold' | 'finalize';
 export type StageId = PqStageId | V6StageId;
 
 export interface WorkerWarmupRequest {
@@ -112,6 +112,8 @@ export type V6WorkerMessage =
       message: string;
       stageId?: V6StageId;
       stageFraction?: number;
+      provingStarted?: boolean;
+      provingDoneMs?: number;
     }
   | { type: 'prove_ok'; requestId: number; result: V6ProveResult }
   | { type: 'tamper_ok'; requestId: number; result: V6TamperResult }
@@ -182,6 +184,8 @@ export type PqWorkerMessage =
       message: string;
       stageId?: PqStageId;
       stageFraction?: number;
+      provingStarted?: boolean;
+      provingDoneMs?: number;
     }
   | { type: 'prove_ok'; requestId: number; result: PqProveResult }
   | { type: 'tamper_ok'; requestId: number; result: PqTamperResult }
