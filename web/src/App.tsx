@@ -100,7 +100,7 @@ interface SideState<R, S extends StageId> {
 }
 
 interface WarmState {
-  ready: boolean;
+  status: 'loading' | 'ready' | 'error';
   message: string;
 }
 
@@ -433,8 +433,8 @@ export default function App() {
   const [runningBoth, setRunningBoth] = useState<boolean>(false);
   const [nowMs, setNowMs] = useState<number>(() => performance.now());
 
-  const [pqWarm, setPqWarm] = useState<WarmState>({ ready: false, message: 'Preloading…' });
-  const [v6Warm, setV6Warm] = useState<WarmState>({ ready: false, message: 'Preloading…' });
+  const [pqWarm, setPqWarm] = useState<WarmState>({ status: 'loading', message: 'Preloading…' });
+  const [v6Warm, setV6Warm] = useState<WarmState>({ status: 'loading', message: 'Preloading…' });
 
   const [pqStates, setPqStates] = useState<Record<ScenarioId, SideState<PqProveResult, PqStageId>>>({
     token: EMPTY_SIDE(),
@@ -469,7 +469,10 @@ export default function App() {
       worker.onmessage = (ev: MessageEvent<PqWorkerMessage>) => {
         const msg = ev.data;
         if (msg.type === 'warmup_status') {
-          setPqWarm({ ready: msg.ready, message: msg.message });
+          setPqWarm({
+            status: msg.ready ? 'ready' : msg.message === 'Preloading…' ? 'loading' : 'error',
+            message: msg.message,
+          });
           return;
         }
         const now = performance.now();
@@ -539,10 +542,15 @@ export default function App() {
       worker.onerror = (ev) => {
         const errMsg = ev.message || 'Prover crashed unexpectedly';
         const tab = activeTabRef.current;
+        setPqWarm({ status: 'error', message: errMsg });
         setPqStates((prev) => ({
           ...prev,
           [tab]: { ...prev[tab], phase: 'error', statusText: errMsg, error: errMsg },
         }));
+        for (const waiter of pqWaitersRef.current.values()) {
+          waiter.resolve();
+        }
+        pqWaitersRef.current.clear();
       };
       pqWorkerRef.current = worker;
     }
@@ -557,7 +565,10 @@ export default function App() {
       worker.onmessage = (ev: MessageEvent<V6WorkerMessage>) => {
         const msg = ev.data;
         if (msg.type === 'warmup_status') {
-          setV6Warm({ ready: msg.ready, message: msg.message });
+          setV6Warm({
+            status: msg.ready ? 'ready' : msg.message === 'Preloading…' ? 'loading' : 'error',
+            message: msg.message,
+          });
           return;
         }
         const now = performance.now();
@@ -632,10 +643,15 @@ export default function App() {
       worker.onerror = (ev) => {
         const errMsg = ev.message || 'Prover crashed unexpectedly';
         const tab = activeTabRef.current;
+        setV6Warm({ status: 'error', message: errMsg });
         setV6States((prev) => ({
           ...prev,
           [tab]: { ...prev[tab], phase: 'error', statusText: errMsg, error: errMsg },
         }));
+        for (const waiter of v6WaitersRef.current.values()) {
+          waiter.resolve();
+        }
+        v6WaitersRef.current.clear();
       };
       v6WorkerRef.current = worker;
     }
@@ -655,7 +671,19 @@ export default function App() {
       startWarmup();
       return undefined;
     }
-    const timer = window.setTimeout(startWarmup, 400);
+    const expectingSwReload =
+      typeof window !== 'undefined' &&
+      window.self === window.top &&
+      window.isSecureContext &&
+      'serviceWorker' in navigator &&
+      (() => {
+        try {
+          return window.sessionStorage.getItem('coiReloaded') !== '1';
+        } catch {
+          return false;
+        }
+      })();
+    const timer = window.setTimeout(startWarmup, expectingSwReload ? 2000 : 100);
     return () => window.clearTimeout(timer);
   }, [appBaseUrl, coi, ensurePqWorker, ensureV6Worker, hwThreads]);
 
@@ -685,10 +713,10 @@ export default function App() {
         ...prev,
         [scenario]: {
           ...prev[scenario],
-          phase: pqWarm.ready ? 'init_pxe' : 'init_wasm',
+          phase: pqWarm.status === 'ready' ? 'init_pxe' : 'init_wasm',
           stageId: null,
           stageFraction: 0,
-          statusText: pqWarm.ready
+          statusText: pqWarm.status === 'ready'
             ? 'Starting prover…'
             : 'Finishing background load of the post-quantum prover…',
           error: null,
@@ -714,7 +742,7 @@ export default function App() {
         });
       });
     },
-    [appBaseUrl, ensurePqWorker, hwThreads, pqWarm.ready],
+    [appBaseUrl, ensurePqWorker, hwThreads, pqWarm.status],
   );
 
   const runProveV6 = useCallback(
@@ -723,10 +751,10 @@ export default function App() {
         ...prev,
         [scenario]: {
           ...prev[scenario],
-          phase: v6Warm.ready ? 'init_pxe' : 'loading_crs',
+          phase: v6Warm.status === 'ready' ? 'init_pxe' : 'loading_crs',
           stageId: null,
           stageFraction: 0,
-          statusText: v6Warm.ready
+          statusText: v6Warm.status === 'ready'
             ? 'Starting prover…'
             : 'Finishing background load of Barretenberg and reference string (6 MiB)…',
           error: null,
@@ -751,7 +779,7 @@ export default function App() {
         });
       });
     },
-    [appBaseUrl, ensureV6Worker, hwThreads, v6Warm.ready],
+    [appBaseUrl, ensureV6Worker, hwThreads, v6Warm.status],
   );
 
   const runProveBoth = useCallback(async () => {
@@ -860,9 +888,14 @@ export default function App() {
         <article className="card pq" data-testid="card-pq">
           <div className="card-header">
             <h2>Post-Quantum Aztec</h2>
-            {!pqWarm.ready && curPq.phase === 'idle' && (
+            {pqWarm.status === 'loading' && curPq.phase === 'idle' && (
               <span className="preload-hint" data-testid="preload-pq">
                 Preloading…
+              </span>
+            )}
+            {pqWarm.status === 'error' && curPq.phase === 'idle' && (
+              <span className="preload-hint error" data-testid="preload-pq" title={pqWarm.message}>
+                Load error — click Prove to retry
               </span>
             )}
           </div>
@@ -956,9 +989,14 @@ export default function App() {
         <article className="card v6" data-testid="card-v6">
           <div className="card-header">
             <h2>Aztec Mainnet v6</h2>
-            {!v6Warm.ready && curV6.phase === 'idle' && (
+            {v6Warm.status === 'loading' && curV6.phase === 'idle' && (
               <span className="preload-hint" data-testid="preload-v6">
                 Preloading…
+              </span>
+            )}
+            {v6Warm.status === 'error' && curV6.phase === 'idle' && (
+              <span className="preload-hint error" data-testid="preload-v6" title={v6Warm.message}>
+                Load error — click Prove to retry
               </span>
             )}
           </div>

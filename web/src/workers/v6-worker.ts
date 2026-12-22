@@ -6,7 +6,7 @@ if (typeof (globalThis as { Buffer?: typeof Buffer }).Buffer === 'undefined') {
   (globalThis as { Buffer?: typeof Buffer }).Buffer = Buffer;
 }
 
-import { Barretenberg } from '@aztec-foundation/bb.js';
+import { Barretenberg, BarretenbergSync } from '@aztec-foundation/bb.js';
 import { loadContractArtifact, type ContractArtifact, type NoirCompiledContract } from '@aztec-labs/aztec.js/abi';
 import { AztecAddress } from '@aztec-labs/aztec.js/addresses';
 import { Contract } from '@aztec-labs/aztec.js/contracts';
@@ -17,7 +17,7 @@ import type { SendOptions } from '@aztec-labs/aztec.js/wallet';
 import { Fq, Fr } from '@aztec-labs/foundation/curves/bn254';
 import { Point } from '@aztec-labs/foundation/curves/grumpkin';
 import { createLogger } from '@aztec-labs/foundation/log';
-import { AztecIndexedDBStore } from '@aztec-labs/kv-store/deprecated/indexeddb';
+import { MemoryAztecKVStore } from '../lib/memory-kv-store';
 import { LazyArtifactProvider } from '@aztec-labs/noir-protocol-circuits-types/client/lazy';
 import type { ExecutionHooks, PXE, TaggingSecretStrategy } from '@aztec-labs/pxe/client/lazy';
 import { ContractInstanceWithAddressSchema } from '@aztec-labs/stdlib/contract';
@@ -49,6 +49,7 @@ const IDB_KEY_G1 = 'aztecDemo_g1_131072';
 const IDB_KEY_G2 = 'aztecDemo_g2';
 const IDB_KEY_GRUMPKIN = 'aztecDemo_grumpkin_32768';
 
+const rootLogger = createLogger('web:v6-worker');
 let activeBaseUrl = new URL('../', self.location.href).href;
 
 function resolveAsset(relPath: string): string {
@@ -301,6 +302,41 @@ async function fetchBinary(relPath: string, expectedBytes?: number): Promise<Uin
   return buf;
 }
 
+async function idbGetWithTimeout<T>(key: string, timeoutMs = 1500): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      idbGet<T>(key).catch(() => undefined),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function detectStaticBbWasmPath(canThread: boolean): Promise<string | undefined> {
+  const actualRel = canThread ? 'assets/barretenberg-threads.wasm.gz' : 'assets/barretenberg.wasm.gz';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(resolveAsset(actualRel), {
+      method: 'HEAD',
+      signal: controller.signal,
+    });
+    if (res.ok) {
+      // bb.js fetchCode inserts `-threads` automatically when shared memory is available.
+      return resolveAsset('assets/barretenberg.wasm.gz');
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function loadCrsBuffers(): Promise<{
   g1: Uint8Array;
   g1IsCompressed: boolean;
@@ -309,9 +345,9 @@ async function loadCrsBuffers(): Promise<{
   grumpkinFromCache: boolean;
 }> {
   const [cachedG1, cachedG2, cachedGrumpkin] = await Promise.all([
-    idbGet<Uint8Array>(IDB_KEY_G1).catch(() => undefined),
-    idbGet<Uint8Array>(IDB_KEY_G2).catch(() => undefined),
-    idbGet<Uint8Array>(IDB_KEY_GRUMPKIN).catch(() => undefined),
+    idbGetWithTimeout<Uint8Array>(IDB_KEY_G1),
+    idbGetWithTimeout<Uint8Array>(IDB_KEY_G2),
+    idbGetWithTimeout<Uint8Array>(IDB_KEY_GRUMPKIN),
   ]);
 
   const g1Hit = cachedG1 instanceof Uint8Array && cachedG1.length === BN254_G1_UNCOMPRESSED_BYTES;
@@ -341,9 +377,18 @@ async function ensureBarretenberg(requestedThreads?: number): Promise<{ bb: Barr
       const canThread = isolated && typeof SharedArrayBuffer !== 'undefined';
       const threads = canThread ? Math.max(1, Math.min(requestedThreads ?? hw, 8)) : 1;
 
-      const [bb, crs] = await Promise.all([
-        Barretenberg.initSingleton({ threads, skipSrsInit: true }),
-        loadCrsBuffers(),
+      const crsTask = loadCrsBuffers();
+      const wasmPath = await detectStaticBbWasmPath(canThread);
+
+      const [bb, , crs] = await Promise.all([
+        Barretenberg.initSingleton({
+          threads,
+          skipSrsInit: true,
+          wasmPath,
+          logger: (msg: string) => rootLogger.debug(msg),
+        }),
+        BarretenbergSync.initSingleton({ wasmPath }).catch(() => undefined),
+        crsTask,
       ]);
 
       const srsRes = await bb.srsInitSrs({
@@ -423,6 +468,7 @@ function ensureProtocolArtifactsWarmed(): Promise<void> {
         provider.getCircuitVkByName('HidingKernelToRollup'),
         provider.getClientCircuitArtifactByName('HidingKernelToRollup'),
         provider.getClientCircuitArtifactByName('PrivateKernelInitArtifact'),
+        provider.getClientCircuitArtifactByName('PrivateKernelInit3Artifact'),
       ]);
     })();
   }
@@ -466,29 +512,22 @@ async function ensureScenarioContracts(warm: WarmContext, scenario: ScenarioId):
 }
 
 /**
- * Boot Barretenberg + 6 MiB CRS + ephemeral IndexedDB-backed PXE wallet in parallel
- * (zero sqlite3.wasm, zero OPFS proxies, zero unused preloaded standard contracts —
- * matching rolling.chat's canonical browser architecture).
+ * Boot Barretenberg + 6 MiB CRS + pure in-memory PXE wallet in parallel
+ * (zero sqlite3.wasm, zero IndexedDB transactions that can race with WASM init in Firefox).
  */
 async function ensureWarmWallet(requestedThreads?: number): Promise<WarmContext> {
   if (!warmContextPromise) {
     warmContextPromise = (async () => {
-      const rootLogger = createLogger('web:v6-worker');
-
-      // Kick off Barretenberg + CRS + protocol kernels + snapshot + ephemeral IndexedDB stores concurrently!
+      // Kick off Barretenberg + CRS + protocol kernels + snapshot concurrently!
       const bbTask = ensureBarretenberg(requestedThreads);
       const protocolTask = ensureProtocolArtifactsWarmed();
       const snapshotTask = ensureSnapshot();
-      const pxeStoreTask = AztecIndexedDBStore.open(rootLogger.createChild('pxe:idb'), undefined, true);
-      const walletStoreTask = AztecIndexedDBStore.open(rootLogger.createChild('wallet:idb'), undefined, true);
+      const pxeStore = new MemoryAztecKVStore();
+      const walletDbStore = new MemoryAztecKVStore();
 
-      // Start booting wallet immediately as soon as snapshot + in-memory IDB stores resolve,
+      // Start booting wallet immediately as soon as snapshot resolves,
       // while Barretenberg & 6 MiB CRS continue loading in parallel!
-      const [bundle, pxeStore, walletDbStore] = await Promise.all([
-        snapshotTask,
-        pxeStoreTask,
-        walletStoreTask,
-      ]);
+      const bundle = await snapshotTask;
       const { snapshot, demo } = bundle;
 
       // Start fetching core Token & FPC artifacts right away (only what initial tab needs).
@@ -606,6 +645,7 @@ async function handleWarmup(requestedThreads?: number): Promise<void> {
     await ensureWarmWallet(requestedThreads);
     post({ type: 'warmup_status', ready: true, message: 'Ready' });
   } catch (err) {
+    console.error('[v6-worker] warmup failed:', err);
     post({
       type: 'warmup_status',
       ready: false,
@@ -941,8 +981,14 @@ async function handleTamper(msg: Extract<V6WorkerRequest, { type: 'tamper' }>): 
 
 ctx.onmessage = (ev: MessageEvent<V6WorkerRequest>) => {
   const msg = ev.data;
-  if (msg.baseUrl) {
+  if (msg.baseUrl && msg.baseUrl !== activeBaseUrl) {
     activeBaseUrl = msg.baseUrl;
+    if (!warmReady) {
+      snapshotPromise = null;
+      artifactCache.clear();
+      bbPromise = null;
+      warmContextPromise = null;
+    }
   }
   if (msg.type === 'warmup') {
     void handleWarmup(msg.threads);

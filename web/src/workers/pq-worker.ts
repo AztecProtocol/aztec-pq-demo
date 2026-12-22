@@ -103,6 +103,11 @@ function proveDescription(scenario: ScenarioId): string {
 async function ensureWasm(requestedThreads?: number) {
   if (!wasmModPromise) {
     wasmModPromise = (async () => {
+      if (typeof SharedArrayBuffer === 'undefined') {
+        throw new Error(
+          'SharedArrayBuffer is unavailable (page requires Cross-Origin-Opener-Policy & Cross-Origin-Embedder-Policy headers)',
+        );
+      }
       const jsUrl = new URL('pq-wasm/pq_demo_wasm.js', activeBaseUrl).href;
       const wasmUrl = new URL('pq-wasm/pq_demo_wasm_bg.wasm', activeBaseUrl).href;
       const mod = (await import(/* @vite-ignore */ jsUrl)) as PqWasmModule;
@@ -137,8 +142,8 @@ async function ensureWarmed(requestedThreads?: number) {
       warmedScenarios.add('token');
       warmReady = true;
 
-      // Lazily pre-prepare the remaining two scenarios in separate turns so they never
-      // block an early click on Token.
+      // Lazily pre-prepare the remaining two scenarios after a delay so they never
+      // starve v6-worker while Barretenberg and the 6 MiB CRS are warming up.
       setTimeout(() => {
         try {
           if (!warmedScenarios.has('eth_sig')) {
@@ -157,8 +162,8 @@ async function ensureWarmed(requestedThreads?: number) {
           } catch {
             // will retry on demand
           }
-        }, 50);
-      }, 50);
+        }, 1500);
+      }, 2000);
 
       return loaded;
     })().catch((err) => {
@@ -184,6 +189,7 @@ async function handleWarmup(requestedThreads?: number): Promise<void> {
     await ensureWarmed(requestedThreads);
     post({ type: 'warmup_status', ready: true, message: 'Ready' });
   } catch (err) {
+    console.error('[pq-worker] warmup failed:', err);
     post({
       type: 'warmup_status',
       ready: false,

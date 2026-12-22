@@ -10,7 +10,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ISOLATION_HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'require-corp',
-  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'cross-origin',
 };
 
 /**
@@ -117,7 +117,7 @@ function aztecRuntimeAssetsPlugin(): Plugin {
           if (cleanUrl === `/assets/${f.name}`) {
             if (existsSync(f.src)) {
               res.setHeader('Content-Type', f.contentType);
-              res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+              res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
               res.end(readFileSync(f.src));
               return;
             }
@@ -125,7 +125,7 @@ function aztecRuntimeAssetsPlugin(): Plugin {
               const extracted = getSingleThreadWasm();
               if (extracted) {
                 res.setHeader('Content-Type', f.contentType);
-                res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+                res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
                 res.end(extracted);
                 return;
               }
