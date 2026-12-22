@@ -30,7 +30,7 @@
             const headers = new Headers(res.headers);
             headers.set('Cross-Origin-Opener-Policy', 'same-origin');
             headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
-            headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+            headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
             const body =
               res.status === 204 || res.status === 205 || res.status === 304 ? null : res.body;
             return new Response(body, {
@@ -58,6 +58,12 @@
   }
 
   if (!('serviceWorker' in navigator) || !window.isSecureContext) {
+    return;
+  }
+
+  // Inside a cross-origin iframe, registering a service worker cannot enable
+  // crossOriginIsolated unless the parent document also sends COOP/COEP headers.
+  if (window.self !== window.top) {
     return;
   }
 
